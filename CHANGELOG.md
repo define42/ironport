@@ -8,10 +8,10 @@ and patch releases; breaking API changes require a major version bump.
 
 ## Unreleased
 
-- Renaming an open temporary file to a final name now defers `CompletedUpload`
-  until the last writer on the same server closes successfully. This applies
-  across SFTP, FTP/FTPS and HTTP uploads. Failed or aborted uploads suppress
-  the pending event.
+- SFTP and FTP/FTPS now reject a temporary-to-final rename while an upload
+  writer on the same server has the file open, including HTTP writers.
+  Retry after all writers close. Only a successful final rename emits
+  `CompletedUpload`.
 
 - FTP and FTPS now honor `ABOR` during data connection setup. Aborting
   `STOR` or `APPE` at this stage preserves existing files and prevents

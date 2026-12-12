@@ -171,8 +171,9 @@ type Config struct {
 	// across SSH, FTP, and HTTP. Zero fields select secure defaults.
 	AuthLimits AuthLimitConfig
 	// TempExtensions marks filenames whose completion notifications wait
-	// for a final rename and successful close of all upload writers on this
-	// server. Matching is case-insensitive. Dotfiles always defer completion.
+	// for a final rename. Close all upload writers before that rename or
+	// the server rejects it. Matching is case-insensitive. Dotfiles always
+	// count as temporary.
 	TempExtensions []string
 	// IdleTimeout bounds authenticated SFTP connection inactivity and FTP
 	// control-session inactivity between commands. Zero selects the package

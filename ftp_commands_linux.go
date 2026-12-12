@@ -3,6 +3,7 @@
 package ironport
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -737,6 +738,10 @@ func (f *ftpSession) cmdRnto(arg string) {
 		ClientIP:     f.clientIP,
 		Protocol:     CompletedUploadProtocolFTP,
 	})
+	if errors.Is(err, errUploadBusy) {
+		_ = f.reply(450, errUploadBusy.Error())
+		return
+	}
 	if err != nil {
 		_ = f.reply(550, ftpErrMsg(err))
 		return

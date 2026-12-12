@@ -311,7 +311,7 @@ func (f *ftpSession) cmdStor(arg string, appendMode bool) {
 	defer func() {
 		if file != nil { // An interrupted handler must also retire its writer.
 			_ = file.Close()
-			upload.finish(false)
+			upload.release()
 		}
 	}()
 
@@ -324,17 +324,16 @@ func (f *ftpSession) cmdStor(arg string, appendMode bool) {
 	}
 
 	log.Printf("upload protocol=ftp path=%q", ftpPath)
-	written, aborted, copyErr, closeErr := f.runUploadCopy(dc, file)
-	file = nil // runUploadCopy closed it.
-	// Retire the writer before a control reply can block the session.
-	success := !aborted && copyErr == nil && closeErr == nil && (expectedSize <= 0 || written == expectedSize)
-	if upload.finish(success) {
-		f.announceUpload(ftpPath, f.fs.FullPath(ftpPath))
-	}
-	if !success {
+	written, aborted, copyErr := f.runUploadCopy(dc, file)
+	success := !aborted && copyErr == nil && (expectedSize <= 0 || written == expectedSize)
+	toClose := file
+	file = nil // closeUpload takes ownership, including on failure.
+	closeErr := f.closeUpload(toClose, upload, ftpPath, success)
+	if !success || closeErr != nil {
 		f.replyUploadFailure(ftpPath, written, expectedSize, aborted, copyErr, closeErr)
 		return
 	}
+	log.Printf("upload complete: %q", ftpPath)
 	_ = f.reply(226, "transfer complete")
 }
 
@@ -361,7 +360,7 @@ func (f *ftpSession) openUploadFile(ftpPath string, appendMode bool, restartOffs
 	if restartOffset > 0 && !appendMode {
 		if code, message := applyRestartOffset(file, restartOffset); code != 0 {
 			_ = file.Close()
-			upload.finish(false)
+			upload.release()
 			_ = f.reply(code, message)
 			return nil, nil
 		}
@@ -370,7 +369,7 @@ func (f *ftpSession) openUploadFile(ftpPath string, appendMode bool, restartOffs
 }
 
 // runUploadCopy performs the STOR data-channel copy and returns the byte
-// count, abort flag, copy error, and close error. It owns the idle-deadline
+// count, abort flag and copy error. It owns the idle-deadline
 // wrapping of the data connection so cmdStor's main flow stays linear.
 //
 // Plain FTP STREAM mode signals end of file by closing the data connection;
@@ -378,7 +377,7 @@ func (f *ftpSession) openUploadFile(ftpPath string, appendMode bool, restartOffs
 // Protected uploads additionally require TLS close_notify: ftpsDataTransport
 // turns raw transport EOF into an error before crypto/tls can treat it as a
 // clean end of stream. cmdStor enforces the size hint when set.
-func (f *ftpSession) runUploadCopy(dc net.Conn, file *os.File) (written int64, aborted bool, copyErr, closeErr error) {
+func (f *ftpSession) runUploadCopy(dc net.Conn, file *os.File) (written int64, aborted bool, copyErr error) {
 	idleDC := &netconn.IdleConn{Conn: dc}
 	idleDC.SetReadTimeout(ftpDataIdleTimeout)
 	aborted, copyErr = f.runTransfer(dc, func() error {
@@ -386,8 +385,7 @@ func (f *ftpSession) runUploadCopy(dc net.Conn, file *os.File) (written int64, a
 		written = n
 		return err
 	})
-	closeErr = file.Close()
-	return written, aborted, copyErr, closeErr
+	return written, aborted, copyErr
 }
 
 // replyUploadFailure reports the first failure of an unsuccessful transfer.
@@ -424,22 +422,16 @@ func applyRestartOffset(file *os.File, restartOffset int64) (int, string) {
 	return 0, ""
 }
 
-// announceUpload publishes the CompletedUpload event for a successful STOR.
-//
-// Completion requires a successful file close and, for protected transfers,
-// the client's TLS close_notify. When ALLO is set, the received byte count
-// must also match. Plain FTP has no authenticated stream closure, so without
-// ALLO it cannot detect a short upload. These checks do not establish whether
-// the client supplied its intended content or a correct size hint.
-func (f *ftpSession) announceUpload(ftpPath, fullPath string) {
-	log.Printf("upload complete: %q", ftpPath)
-	if shouldDeferCompletion(ftpPath, f.tempExts) {
-		log.Printf("upload complete: %q is a deferred name (temp extension or dotfile), deferring CompletedUploads notification", ftpPath)
-		return
+// closeUpload uses the queue captured by this FTP session. A failed
+// transfer still closes the file and releases the active writer.
+func (f *ftpSession) closeUpload(file *os.File, upload *activeUpload, ftpPath string, success bool) error {
+	uploads := f.uploads
+	if !success {
+		uploads = nil
 	}
-	publishUpload(f.uploads, CompletedUpload{
+	return upload.closeFile(file, uploads, f.tempExts, CompletedUpload{
 		Username:     f.username,
-		FullFilePath: fullPath,
+		FullFilePath: f.fs.FullPath(ftpPath),
 		FilePath:     ftpPath,
 		ClientIP:     f.clientIP,
 		Protocol:     CompletedUploadProtocolFTP,

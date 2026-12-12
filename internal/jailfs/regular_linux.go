@@ -5,6 +5,7 @@ package jailfs
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"syscall"
 
@@ -22,12 +23,12 @@ func fileID(st *unix.Stat_t) FileID {
 }
 
 // RegularID returns the identity of a regular file without opening it for I/O.
-func (j *FS) RegularID(clientPath string) (FileID, bool) {
+func (j *FS) RegularID(clientPath string) (FileID, bool, error) {
 	info, err := j.Stat(clientPath)
 	if err != nil || !info.Mode().IsRegular() {
-		return FileID{}, false
+		return FileID{}, false, err
 	}
-	return fileID(info.Sys().(*unix.Stat_t)), true
+	return fileID(info.Sys().(*unix.Stat_t)), true, nil
 }
 
 // PinnedFile owns either a newly created file or an O_PATH descriptor.
@@ -137,7 +138,9 @@ func (p *PinnedFile) Open() (*os.File, error) {
 			return nil, &os.PathError{Op: "open", Path: p.path, Err: err}
 		}
 	}
-	return os.NewFile(uintptr(fd), CleanPath(p.path)), nil
+	// This descriptor has already been resolved inside the jail. Only use
+	// the basename as its display name in diagnostics and descriptor stats.
+	return os.NewFile(uintptr(fd), filepath.Base(CleanPath(p.path))), nil
 }
 
 func (p *PinnedFile) reopen(pin int) (int, error) {

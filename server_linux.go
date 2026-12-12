@@ -111,7 +111,7 @@ type Server struct {
 	// to access it as a receive-only stream.
 	authEvents chan AuthEvent
 	// tempExtensions contains normalized, case-insensitive suffixes that
-	// defer completion until both final rename and successful writer close.
+	// defer completion until a final rename after all writers close.
 	tempExtensions []string
 	// idleTimeout bounds how long an authenticated SFTP connection may sit
 	// without receiving any data before being closed. A zero value selects

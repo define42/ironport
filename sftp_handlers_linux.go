@@ -26,6 +26,8 @@ func sanitizeSFTPErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, errUploadBusy):
+		return errUploadBusy
 	case errors.Is(err, syscall.ENOTEMPTY):
 		return syscall.ENOTEMPTY
 	case errors.Is(err, syscall.EISDIR):
@@ -99,8 +101,8 @@ func (j jail) Fileread(r *sftp.Request) (reader io.ReaderAt, err error) {
 // signalling that the upload is complete. The sftp request server calls Close()
 // on the returned io.WriterAt when it detects an io.Closer.
 //
-// A temporary name requires both a final rename and successful close.
-// The server's upload tracker handles a rename that precedes Close.
+// Temporary files are announced only on a final rename after all writers
+// have closed. A client that tries sooner must retry the rename.
 //
 // Write errors and transfer aborts are recorded through TransferError so Close
 // does not announce a failed upload on CompletedUploads. pkg/sftp invokes
@@ -155,32 +157,24 @@ func (w *writeLogger) TransferError(err error) {
 
 func (w *writeLogger) Close() (err error) {
 	defer deferRecoverSFTPPanicf(&err, nil, "sftp write close panic user=%q ip=%q path=%q: %v\n%s", w.username, w.clientIP, w.filepath)()
-	err = w.File.Close()
 	w.mu.Lock()
 	transferErr := w.transferErr
 	w.mu.Unlock()
-	announce := w.upload.finish(err == nil && transferErr == nil)
+	uploads := w.uploads
+	if transferErr != nil {
+		uploads = nil
+	}
+	err = w.upload.closeFile(w.File, uploads, w.tempExts, CompletedUpload{
+		Username:     w.username,
+		FullFilePath: w.fullFilepath,
+		FilePath:     w.filepath,
+		ClientIP:     w.clientIP,
+		Protocol:     CompletedUploadProtocolSFTP,
+	})
 	if transferErr != nil {
 		log.Printf("upload interrupted: %q: %v; not announcing on CompletedUploads", w.filepath, transferErr)
-		return err
-	}
-	if announce {
+	} else if err == nil {
 		log.Printf("upload complete: %q", w.filepath)
-		if shouldDeferCompletion(w.filepath, w.tempExts) {
-			// File is still considered "in progress"; defer notification
-			// until the client renames it to its final (non-temp) name.
-			log.Printf("upload complete: %q is a deferred name (temp extension or dotfile), deferring CompletedUploads notification", w.filepath)
-			return nil
-		}
-		// Announce the completed upload on the queue; non-blocking so a slow
-		// consumer never stalls the upload handler.
-		publishUpload(w.uploads, CompletedUpload{
-			Username:     w.username,
-			FullFilePath: w.fullFilepath,
-			FilePath:     w.filepath,
-			ClientIP:     w.clientIP,
-			Protocol:     CompletedUploadProtocolSFTP,
-		})
 	}
 	return err
 }
@@ -258,7 +252,7 @@ func (j jail) openWriter(r *sftp.Request, accessMode int) (writer *budgetWriter,
 		if writer == nil {
 			if f != nil {
 				_ = f.Close()
-				upload.finish(false)
+				upload.release()
 			}
 			release()
 		}
@@ -395,6 +389,18 @@ func (j jail) Filelist(r *sftp.Request) (lister sftp.ListerAt, err error) {
 	}
 }
 
+// SETSTAT with a size opens a short-lived writer too. Register it before a
+// possible lease wait so a final rename cannot overtake the truncate.
+func (j jail) truncate(name string, size int64) error {
+	f, upload, err := j.tracker.open(j.fs, name, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer upload.release()
+	defer func() { _ = f.Close() }()
+	return f.Truncate(size)
+}
+
 // applyAttrs applies SFTP pathname Setstat attributes to the file referenced
 // by r.Filepath, constrained to the operations that can run safely as the
 // server process and consistent with the hardened "no symlinks anywhere"
@@ -433,7 +439,7 @@ func (j jail) applyAttrs(r *sftp.Request) error {
 		if attrs.Size > math.MaxInt64 {
 			return os.ErrInvalid
 		}
-		if err := j.fs.Truncate(r.Filepath, int64(attrs.Size)); err != nil {
+		if err := j.truncate(r.Filepath, int64(attrs.Size)); err != nil {
 			return err
 		}
 	}

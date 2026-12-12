@@ -3,6 +3,7 @@
 package ironport
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,7 +12,21 @@ import (
 )
 
 func TestSFTPRenameOpenTemp(t *testing.T) {
+	t.Run("rename", func(t *testing.T) { checkSFTPRenameRetry(t, false) })
+	t.Run("posix overwrite", func(t *testing.T) { checkSFTPRenameRetry(t, true) })
+}
+
+func checkSFTPRenameRetry(t *testing.T, overwrite bool) {
+	t.Helper()
 	srv, client, root, _ := startSFTPRenameTest(t)
+	rename := client.Rename
+	final := filepath.Join(root, "final")
+	if overwrite {
+		rename = client.PosixRename
+		if err := os.WriteFile(final, []byte("old contents"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f, err := client.Create("/.upload")
 	if err != nil {
 		t.Fatal(err)
@@ -19,8 +34,12 @@ func TestSFTPRenameOpenTemp(t *testing.T) {
 	if _, err := f.Write([]byte("prefix")); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Rename("/.upload", "/final"); err != nil {
-		t.Fatal(err)
+	requireSFTPRenameBusy(t, rename("/.upload", "/final"))
+	assertFTPUploadContents(t, root, ".upload", "prefix")
+	if overwrite {
+		assertFTPUploadContents(t, root, "final", "old contents")
+	} else if _, err := os.Stat(final); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected rename created destination: %v", err)
 	}
 	requireNoRenameUpload(t, srv)
 	if _, err := f.Write([]byte(" and suffix")); err != nil {
@@ -29,36 +48,40 @@ func TestSFTPRenameOpenTemp(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	assertWriterCompletedUpload(t, srv.CompletedUploads(), "/final", filepath.Join(root, "final"))
 	requireNoRenameUpload(t, srv)
-	got, err := os.ReadFile(filepath.Join(root, "final")) //nolint:gosec // path under t.TempDir()
-	if err != nil || string(got) != "prefix and suffix" {
-		t.Fatalf("completed file = %q, %v", got, err)
+	if err := rename("/.upload", "/final"); err != nil {
+		t.Fatal(err)
 	}
+	assertFTPUploadContents(t, root, "final", "prefix and suffix")
+	assertWriterCompletedUpload(t, srv.CompletedUploads(), "/final", final)
+	requireNoRenameUpload(t, srv)
 }
 
 func TestSFTPRenameOpenTempWaitsForAllWriters(t *testing.T) {
 	srv, client, root, addr := startSFTPRenameTest(t)
 	other := dialSFTP(t, addr, "bob", "pw")
-	first, err := client.Create("/item.TMP")
+	first, err := client.Create("/.upload")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The second session opens the same inode through another name.
-	if err := os.Link(filepath.Join(root, "item.TMP"), filepath.Join(root, ".alias")); err != nil {
+	// A temporary-to-temporary rename remains legal while writing.
+	if err := client.Rename("/.upload", "/item.TMP"); err != nil {
 		t.Fatal(err)
 	}
-	last, err := other.OpenFile("/.alias", os.O_WRONLY)
+	if err := os.Link(filepath.Join(root, "item.TMP"), filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	last, err := other.OpenFile("/alias", os.O_WRONLY)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Rename("/item.TMP", "/ready"); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Rename("/ready", "/final"); err != nil {
-		t.Fatal(err)
-	}
+	requireSFTPRenameBusy(t, client.Rename("/item.TMP", "/final"))
 	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Only the other session's writer on an ordinary hard link remains.
+	requireSFTPRenameBusy(t, client.Rename("/item.TMP", "/final"))
+	if err := client.Rename("/item.TMP", "/.staged"); err != nil {
 		t.Fatal(err)
 	}
 	requireNoRenameUpload(t, srv)
@@ -68,41 +91,22 @@ func TestSFTPRenameOpenTempWaitsForAllWriters(t *testing.T) {
 	if err := last.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// A rejected finalization must not consume the alias's own close event.
+	assertWriterCompletedUpload(t, srv.CompletedUploads(), "/alias", filepath.Join(root, "alias"))
+	requireNoRenameUpload(t, srv)
+	if err := client.Rename("/.staged", "/final"); err != nil {
+		t.Fatal(err)
+	}
+	assertFTPUploadContents(t, root, "final", "last writer")
 	assertWriterCompletedUpload(t, srv.CompletedUploads(), "/final", filepath.Join(root, "final"))
 	requireNoRenameUpload(t, srv)
 }
 
-func TestSFTPRenameOpenTempInvalidatesPendingPath(t *testing.T) {
-	for _, action := range []string{"back to temporary", "replacement"} {
-		t.Run(action, func(t *testing.T) {
-			srv, client, root, _ := startSFTPRenameTest(t)
-			f, err := client.Create("/.upload")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := client.Rename("/.upload", "/final"); err != nil {
-				t.Fatal(err)
-			}
-			if action == "replacement" {
-				replaceSFTPRenameTarget(t, client, root)
-			} else if err := client.Rename("/final", "/again.tmp"); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.Close(); err != nil {
-				t.Fatal(err)
-			}
-			requireNoRenameUpload(t, srv)
-		})
-	}
-}
-
-func replaceSFTPRenameTarget(t *testing.T, client *sftp.Client, root string) {
+func requireSFTPRenameBusy(t *testing.T, err error) {
 	t.Helper()
-	if err := client.Remove("/final"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "final"), []byte("other file"), 0o600); err != nil {
-		t.Fatal(err)
+	status, ok := errors.AsType[*sftp.StatusError](err)
+	if !ok || status.FxCode() != sftp.ErrSSHFxFailure {
+		t.Fatalf("rename of open temporary file = %v, want SSH_FX_FAILURE", err)
 	}
 }
 
@@ -130,27 +134,37 @@ func requireNoRenameUpload(t *testing.T, srv *Server) {
 	}
 }
 
-// A different hard link shares the writer count, but renaming the link
-// must not redirect a pending event away from the original final name.
-func TestSFTPRenameOpenTempOtherLink(t *testing.T) {
-	srv, client, root, _ := startSFTPRenameTest(t)
+// A client can keep a descriptor to the old destination open even after
+// another client successfully retries a POSIX rename over it.
+func TestSFTPRenameOpenTempDisplacedWriter(t *testing.T) {
+	srv, client, root, addr := startSFTPRenameTest(t)
+	other := dialSFTP(t, addr, "bob", "pw")
+	old, err := other.Create("/final")
+	if err != nil {
+		t.Fatal(err)
+	}
 	f, err := client.Create("/.upload")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(filepath.Join(root, ".upload"), filepath.Join(root, "alias")); err != nil {
+	requireSFTPRenameBusy(t, client.PosixRename("/.upload", "/final"))
+	if _, err := f.Write([]byte("complete")); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Rename("/.upload", "/final"); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Rename("/alias", "/other"); err != nil {
-		t.Fatal(err)
-	}
-	requireNoRenameUpload(t, srv)
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
+	requireNoRenameUpload(t, srv)
+	if err := client.PosixRename("/.upload", "/final"); err != nil {
+		t.Fatal(err)
+	}
 	assertWriterCompletedUpload(t, srv.CompletedUploads(), "/final", filepath.Join(root, "final"))
+	if _, err := old.Write([]byte("old file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertFTPUploadContents(t, root, "final", "complete")
 	requireNoRenameUpload(t, srv)
 }

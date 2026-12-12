@@ -332,14 +332,15 @@ func (s *Server) storeUploadPart(jfs *jailfs.FS, p *multipart.Part, username, cl
 		log.Printf("upload failed protocol=http user=%q path=%q: create parent dirs: %q", username, clientPath, err.Error())
 		return uploadResult{path: clientPath, serverErr: true}
 	}
-	announce, err := s.streamToJailFile(jfs, clientPath, p)
-	if err != nil {
+	evt := CompletedUpload{
+		Username: username, ClientIP: clientIP, Protocol: CompletedUploadProtocolHTTP,
+		FilePath: clientPath, FullFilePath: jfs.FullPath(clientPath),
+	}
+	if err := s.streamToJailFile(jfs, evt, p); err != nil {
 		log.Printf("upload interrupted protocol=http user=%q path=%q: %q", username, clientPath, err.Error())
 		return uploadResult{path: clientPath, serverErr: true}
 	}
-	if announce {
-		s.announceHTTPUpload(username, clientIP, clientPath, jfs.FullPath(clientPath))
-	}
+	log.Printf("upload complete protocol=http user=%q path=%q", username, clientPath)
 	return uploadResult{path: clientPath, stored: true}
 }
 
@@ -426,47 +427,23 @@ func sanitizeUploadPath(rawFilename string) (clientPath string, ok bool) {
 	return "/" + rel, true
 }
 
-// streamToJailFile copies src into a freshly truncated file at clientPath,
-// overwriting any existing file (the same create/truncate semantics as an
-// SFTP/FTP STOR). The destination is opened through the jail's openat2 path so
-// symlink components and traversal are rejected by the kernel.
-func (s *Server) streamToJailFile(jfs *jailfs.FS, clientPath string, src io.Reader) (announce bool, err error) {
-	f, upload, err := s.uploadTracker.open(jfs, clientPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, httpUploadFilePerm)
+// streamToJailFile uses the same jailed create/truncate semantics as STOR.
+// Only a successful copy and close can publish an ordinary upload.
+func (s *Server) streamToJailFile(jfs *jailfs.FS, evt CompletedUpload, src io.Reader) (err error) {
+	f, upload, err := s.uploadTracker.open(jfs, evt.FilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, httpUploadFilePerm)
 	if err != nil {
-		return false, err
+		return err
 	}
-	copied := false
+	var uploads chan<- CompletedUpload
 	defer func() {
-		closeErr := f.Close()
-		if err == nil {
+		if closeErr := upload.closeFile(f, uploads, s.tempExtensions, evt); err == nil {
 			err = closeErr
 		}
-		announce = upload.finish(copied && err == nil)
 	}()
-	_, err = io.Copy(f, src)
-	copied = err == nil
-	return false, err
-}
-
-// announceHTTPUpload publishes the CompletedUpload event for a successful HTTP
-// upload, applying the same TempExtensions/dotfile deferral as SFTP and FTP.
-// Because an HTTP upload has no later rename step, a deferred name (a dotfile or
-// a configured temp extension) is intentionally never announced over HTTP
-// alone; it is announced if and when the file is renamed to a final name via
-// SFTP/FTP.
-func (s *Server) announceHTTPUpload(username, clientIP, clientPath, fullPath string) {
-	log.Printf("upload complete protocol=http user=%q path=%q", username, clientPath)
-	if shouldDeferCompletion(clientPath, s.configuredTempExtensions()) {
-		log.Printf("upload complete: %q is a deferred name (temp extension or dotfile), deferring CompletedUploads notification", clientPath)
-		return
+	if _, err = io.Copy(f, src); err == nil {
+		uploads = s.completedUploadsChan()
 	}
-	publishUpload(s.completedUploadsChan(), CompletedUpload{
-		Username:     username,
-		FullFilePath: fullPath,
-		FilePath:     clientPath,
-		ClientIP:     clientIP,
-		Protocol:     CompletedUploadProtocolHTTP,
-	})
+	return err
 }
 
 func (s *Server) announceHTTPAuthEvent(eventType AuthEventType, username, clientIP string) {

@@ -3,37 +3,32 @@
 package ironport
 
 import (
+	"errors"
 	"os"
 	"sync"
 
 	"github.com/define42/ironport/internal/jailfs"
 )
 
-// uploadTracker is shared by all sessions and protocols on one Server.
-// A rename must see every writer that has pinned its source, even if an
-// open is waiting for a file lease or the writer used a hard link.
+var errUploadBusy = errors.New("file busy")
+
+// uploadTracker counts writers across all sessions and protocols on one Server.
+// A rename must see every writer that has pinned its source, including writers
+// using another hard link or waiting for a file lease.
 type uploadTracker struct {
-	// Renames exclude both pin-and-register and completion. Concurrent
-	// opens and closes share the read lock and use mu for the map.
-	names  sync.RWMutex
-	mu     sync.Mutex
-	active map[jailfs.FileID]*activeUpload
+	// names excludes renames while resolving a name and registering its inode.
+	// mu protects the counts so unrelated opens can proceed in parallel.
+	names   sync.RWMutex
+	changes uint64 // guarded by names, incremented on rename or unlink
+	mu      sync.Mutex
+	active  map[jailfs.FileID]int
 }
 
 type activeUpload struct {
 	tracker *uploadTracker
+	fs      *jailfs.FS
 	id      jailfs.FileID
-	writers int
-	failed  bool
-	pending *pendingRename
-}
-
-// A rename can outlive the session that issued it. Keep the renamer's
-// authenticated root for revalidation, never reopen a reporting path.
-type pendingRename struct {
-	root    *jailfs.FS
-	uploads chan<- CompletedUpload
-	event   CompletedUpload
+	changes uint64
 }
 
 func (t *uploadTracker) open(fs *jailfs.FS, name string, flags int, perm os.FileMode) (*os.File, *activeUpload, error) {
@@ -49,7 +44,7 @@ func (t *uploadTracker) open(fs *jailfs.FS, name string, flags int, perm os.File
 	// nor the transfer holds a tracker lock.
 	f, err := pin.Open()
 	if err != nil {
-		upload.finish(false)
+		upload.release()
 		return nil, nil, err
 	}
 	return f, upload, nil
@@ -65,75 +60,84 @@ func (t *uploadTracker) pin(fs *jailfs.FS, name string, flags int, perm os.FileM
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.active == nil {
-		t.active = make(map[jailfs.FileID]*activeUpload)
+		t.active = make(map[jailfs.FileID]int)
 	}
-	a := t.active[pin.ID]
-	if a == nil {
-		a = &activeUpload{tracker: t, id: pin.ID}
-		t.active[pin.ID] = a
-	}
-	a.writers++
-	return pin, a, nil
+	t.active[pin.ID]++
+	return pin, &activeUpload{tracker: t, fs: fs, id: pin.ID, changes: t.changes}, nil
 }
 
-// finish retires one writer after close and protocol validation. It returns
-// whether the caller should apply its ordinary close notification policy.
-// A pending rename replaces that policy for all writers of the same inode.
-func (a *activeUpload) finish(success bool) bool {
+// release runs once per writer after its descriptor closes, even on failure.
+// A rejected rename leaves no pending event or other state to clean up.
+func (a *activeUpload) release() {
 	if a == nil {
-		return success
+		return
 	}
-	ordinary, dropped := a.retire(success)
-	if dropped != "" {
-		logDroppedUpload(dropped)
-	}
-	return ordinary
-}
-
-func (a *activeUpload) retire(success bool) (ordinary bool, dropped string) {
 	t := a.tracker
-	t.names.RLock()
-	defer t.names.RUnlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	a.failed = a.failed || !success
-	a.writers--
-	if a.writers == 0 {
+	t.active[a.id]--
+	if t.active[a.id] == 0 {
 		delete(t.active, a.id)
-		dropped = a.completeRename()
 	}
-	return success && a.pending == nil, dropped
 }
 
-func (a *activeUpload) completeRename() string {
-	p := a.pending
-	if p == nil || p.root == nil {
-		return ""
+// closeFile closes a writer and retires its registration on every outcome.
+// A nil queue means the transfer failed or was interrupted. In either case
+// a later explicit rename is independent of this close.
+func (a *activeUpload) closeFile(f *os.File, uploads chan<- CompletedUpload, tempExts []string, evt CompletedUpload) error {
+	defer a.release()
+	if uploads == nil || shouldDeferCompletion(evt.FilePath, tempExts) {
+		return f.Close()
 	}
-	defer func() { _ = p.root.Close() }()
-	if !a.failed && p.matches(a.id) && !tryPublishUpload(p.uploads, p.event) {
-		return p.event.FilePath
+	dropped, err := a.closeAndPublish(f, uploads, evt)
+	if dropped {
+		logDroppedUpload(evt.FilePath)
 	}
-	return ""
+	return err
 }
 
-func (p *pendingRename) matches(id jailfs.FileID) bool {
-	current, ok := p.root.RegularID(p.event.FilePath)
-	return ok && current == id
+// Validate the name while the live descriptor still prevents inode reuse.
+// Order the close and nonblocking queue send with renames and unlinks. The
+// usual case, with no intervening name change, needs no extra stat.
+func (a *activeUpload) closeAndPublish(f *os.File, uploads chan<- CompletedUpload, evt CompletedUpload) (bool, error) {
+	if a != nil {
+		t := a.tracker
+		t.names.RLock()
+		defer t.names.RUnlock()
+		if a.changes != t.changes && !a.matches(evt.FilePath) {
+			return false, f.Close()
+		}
+	}
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	return !tryPublishUpload(uploads, evt), nil
 }
 
-// remove serializes unlink with the destination checks in rename and finish.
+func (a *activeUpload) matches(name string) bool {
+	id, regular, err := a.fs.RegularID(name)
+	return err == nil && regular && id == a.id
+}
+
+func (t *uploadTracker) busy(id jailfs.FileID) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active[id] > 0
+}
+
 func (t *uploadTracker) remove(fs *jailfs.FS, name string) error {
-	if t != nil {
-		t.names.Lock()
-		defer t.names.Unlock()
+	if t == nil {
+		return fs.Remove(name)
 	}
-	return fs.Remove(name)
+	t.names.Lock()
+	defer t.names.Unlock()
+	if err := fs.Remove(name); err != nil {
+		return err
+	}
+	t.changes++
+	return nil
 }
 
-// rename preserves immediate notifications for closed temporary files.
-// For an active upload, a further rename can change or withdraw the pending
-// destination. A removed or replaced destination fails revalidation on close.
 func (t *uploadTracker) rename(fs *jailfs.FS, uploads chan<- CompletedUpload, tempExts []string, oldPath string, evt CompletedUpload) error {
 	if t == nil {
 		t = &uploadTracker{}
@@ -148,39 +152,22 @@ func (t *uploadTracker) rename(fs *jailfs.FS, uploads chan<- CompletedUpload, te
 func (t *uploadTracker) renameFile(fs *jailfs.FS, uploads chan<- CompletedUpload, tempExts []string, oldPath string, evt CompletedUpload) (bool, error) {
 	t.names.Lock()
 	defer t.names.Unlock()
+	announce := shouldDeferCompletion(oldPath, tempExts) && !shouldDeferCompletion(evt.FilePath, tempExts)
+	if announce {
+		// Check before changing either name. A failed lookup must never be
+		// interpreted as an idle source. Directories do not complete uploads.
+		id, regular, err := fs.RegularID(oldPath)
+		if err != nil {
+			return false, err
+		}
+		if regular && t.busy(id) {
+			return false, errUploadBusy
+		}
+		announce = regular
+	}
 	if err := fs.Rename(oldPath, evt.FilePath); err != nil {
 		return false, err
 	}
-	id, ok := fs.RegularID(evt.FilePath)
-	if !ok {
-		return false, nil
-	}
-	fromTemp := shouldDeferCompletion(oldPath, tempExts)
-	toTemp := shouldDeferCompletion(evt.FilePath, tempExts)
-	if a := t.active[id]; a != nil {
-		a.renamed(fs, uploads, evt, fromTemp, toTemp)
-		return false, nil
-	}
-	if !fromTemp || toTemp {
-		return false, nil
-	}
-	return !tryPublishUpload(uploads, evt), nil
-}
-
-func (a *activeUpload) renamed(fs *jailfs.FS, uploads chan<- CompletedUpload, evt CompletedUpload, fromTemp, toTemp bool) {
-	if p := a.pending; p != nil && p.root != nil {
-		// Moving a different hard link does not move the pending name.
-		if p.matches(a.id) {
-			return
-		}
-		_ = p.root.Close()
-	} else if !fromTemp && !toTemp {
-		return
-	}
-	p := &pendingRename{uploads: uploads, event: evt}
-	a.pending = p
-	if !toTemp {
-		// Suppress the event if the root cannot be retained.
-		p.root, _ = fs.Clone()
-	}
+	t.changes++
+	return announce && !tryPublishUpload(uploads, evt), nil
 }

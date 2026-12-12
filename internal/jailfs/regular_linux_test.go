@@ -372,7 +372,7 @@ func TestPinnedUploadKeepsIdentityUntilOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeDirectoryTestFile(t, root, "original", "replacement")
-	if id, ok := fs.RegularID("moved"); !ok || id != pin.ID {
+	if id, ok, err := fs.RegularID("moved"); err != nil || !ok || id != pin.ID {
 		t.Fatal("rename lost pinned identity")
 	}
 	file, err := pin.Open()

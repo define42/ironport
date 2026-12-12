@@ -41,15 +41,6 @@ const (
 	AuthFailureThrottled AuthFailureReason = "Throttled"
 )
 
-// publishUpload sends evt to uploads without blocking the caller. When the
-// channel buffer is full the event is dropped and a single line is logged so
-// operators can spot a slow consumer.
-func publishUpload(uploads chan<- CompletedUpload, evt CompletedUpload) {
-	if !tryPublishUpload(uploads, evt) {
-		logDroppedUpload(evt.FilePath)
-	}
-}
-
 // tryPublishUpload allows the tracker to order the nonblocking send with
 // opens and renames without calling the application's logger under a lock.
 func tryPublishUpload(uploads chan<- CompletedUpload, evt CompletedUpload) bool {

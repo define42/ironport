@@ -15,9 +15,9 @@ A production-ready, embeddable SFTP server and FTP server library for Go with a 
 - **Per-user jail (chroot)** — each user is confined to a configurable root directory. Every client path is resolved via Linux `openat2` with `RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS`, so the kernel itself rejects path traversal and any symlink anywhere in the lookup
 - **Fine-grained permissions** — independent `CanRead` / `CanWrite` flags per user
 - **Dynamic user management** — add, remove, and update users and their authorized keys at runtime without restarting the server
-- **Upload notifications** — a buffered `CompletedUploads()` stream delivers a `CompletedUpload` struct (protocol — `SFTP`, `FTP`, or `HTTP` — username, full on-disk path, jail-relative path, and client IP) for every successfully closed upload
+- **Upload notifications** — a buffered `CompletedUploads()` stream reports completed uploads with the protocol (`SFTP`, `FTP`, or `HTTP`), username, full on-disk path, jail-relative path, and client IP
 - **Auth notifications** — a buffered `AuthEvents()` stream delivers `LoginSuccess`, `LoginFailed`, and `Logout` events for SFTP and FTP sessions; HTTP uploads emit `LoginSuccess`/`LoginFailed` per authenticated request
-- **Temp-file aware completion** — dotfiles and names matching `TempExtensions` (for example, `.tmp` or `.writing`) wait for both a final rename and successful upload completion
+- **Temp-file aware completion** — dotfiles and names matching `TempExtensions` (for example, `.tmp` or `.writing`) are announced on a final rename after all writers close
 - **Graceful shutdown** — `Close()` stops the listener immediately and lets in-flight sessions finish on their own. `Shutdown(ctx)` stops the listener AND waits for in-flight sessions to finish, force-closing any that remain when `ctx` expires
 - **Thread-safe runtime APIs** — user-management helpers and listener lifecycle methods are safe to call while the server is running
 - **Resource limits** — finite caps on connections, SSH channels, SFTP handles, passive FTP listeners, and concurrent HTTP requests, with absolute login deadlines and shared authentication throttling
@@ -194,18 +194,25 @@ Extension matching is case-insensitive. Dotfiles such as `.in-progress`
 always count as temporary, even with no configured extensions. Only regular
 files qualify for completion events.
 
-- **Close first.** Renaming a closed temporary file to a final name immediately
-  queues a `CompletedUpload` for the final path.
-- **Rename first.** The rename succeeds immediately and the writer can keep
-  writing. The event waits for the last writer to close successfully. A failed
-  or aborted upload suppresses the pending event. Moving the file back to a
-  temporary name, deleting it, or replacing it also cancels that destination.
+Finish the upload, check that it succeeded, and close every writer before
+renaming the temporary file to its final name. The successful rename queues
+a `CompletedUpload` for the final path with the account, client and protocol
+that performed the rename.
 
-One `Server` tracks writers by device and inode across SFTP, FTP/FTPS and
-HTTP sessions. The event identifies the account, client and protocol that
-performed the rename. Each pending final name retains one jail-root descriptor
-to verify the file identity at close, even if the renaming session disconnects.
-Writers in other server instances or external processes are outside this tracking.
+If a writer is still open, the server rejects the final rename. Both names
+stay unchanged and no event is queued. SFTP returns `SSH_FX_FAILURE` and
+FTP/FTPS returns `450 file busy` on `RNTO`. After the last writer closes,
+retry the rename (both `RNFR` and `RNTO` for FTP). Closing the file alone
+does not retry the rename. Renaming between temporary names remains allowed.
+
+For ordinary uploads, a successful close queues the event. If another
+client removed or replaced the original path, the old writer's close
+does not announce the replacement.
+
+One `Server` tracks upload writers by device and inode across SFTP, FTP/FTPS
+and HTTP, including writers using a different hard link. Read-only handles
+do not block the rename. Other server instances and external processes are
+outside this tracking.
 
 ### Pinning SSH algorithms
 
@@ -557,8 +564,8 @@ The endpoint accepts one or more files per request:
   is never silent. Files that did store are kept.
 
 HTTP follows the same temporary-file rules. A dotfile or a name matching
-`TempExtensions` needs a final rename over SFTP or FTP. If that happens
-during the HTTP upload, the event waits for the upload to finish successfully.
+`TempExtensions` needs a final rename over SFTP or FTP. Wait for the HTTP
+upload to succeed before issuing that rename.
 
 A quick upload with `curl`:
 

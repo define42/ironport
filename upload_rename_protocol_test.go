@@ -4,6 +4,7 @@ package ironport
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -48,15 +49,13 @@ func checkFTPUploadRename(t *testing.T, outcome string) {
 		t.Fatal(err)
 	}
 	waitForRenamePrefix(t, root)
-	if err := renamer.Rename("/.upload", "/final"); err != nil {
-		t.Fatal(err)
-	}
-	assertNoFTPUploadCompletion(t, srv.CompletedUploads())
+	requireSFTPRenameBusy(t, renamer.Rename("/.upload", "/final"))
+	requireTemporaryUpload(t, srv, root, "prefix")
 	if outcome == "abort" {
 		writer.command(426, "ABOR")
 		writer.read(226)
 		writer.command(200, "NOOP")
-		assertNoFTPUploadCompletion(t, srv.CompletedUploads())
+		requireTemporaryUpload(t, srv, root, "prefix")
 		return
 	}
 	if _, err := io.WriteString(data, "suffix"); err != nil {
@@ -66,10 +65,14 @@ func checkFTPUploadRename(t *testing.T, outcome string) {
 	if outcome == "size mismatch" {
 		writer.read(551)
 		writer.command(200, "NOOP")
-		assertNoFTPUploadCompletion(t, srv.CompletedUploads())
+		requireTemporaryUpload(t, srv, root, "prefixsuffix")
 		return
 	}
 	writer.read(226)
+	requireTemporaryUpload(t, srv, root, "prefixsuffix")
+	if err := renamer.Rename("/.upload", "/final"); err != nil {
+		t.Fatal(err)
+	}
 	requireProtocolRename(t, srv, root, CompletedUploadProtocolSFTP)
 }
 
@@ -96,10 +99,11 @@ func TestHTTPUploadRenamedByFTP(t *testing.T) {
 	body, contentType := buildMultipartUpload(t, "file", ".upload", []byte("prefixsuffix"))
 	split := bytes.Index(body.Bytes(), []byte("suffix"))
 	rename := renameUploadReader(func() {
-		assertFTPUploadContents(t, root, ".upload", "prefix")
 		renamer.command(350, "RNFR .upload")
-		renamer.command(250, "RNTO final")
-		assertNoFTPUploadCompletion(t, srv.CompletedUploads())
+		if msg := renamer.command(450, "RNTO final"); msg != "file busy" {
+			t.Fatalf("RNTO reply = %q, want file busy", msg)
+		}
+		requireTemporaryUpload(t, srv, root, "prefix")
 	})
 	src := io.MultiReader(bytes.NewReader(body.Bytes()[:split]), rename, bytes.NewReader(body.Bytes()[split:]))
 	req := httptest.NewRequest(http.MethodPost, "/upload", src)
@@ -110,6 +114,9 @@ func TestHTTPUploadRenamedByFTP(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("HTTP upload = %d, want 201", rec.Code)
 	}
+	requireTemporaryUpload(t, srv, root, "prefixsuffix")
+	renamer.command(350, "RNFR .upload")
+	renamer.command(250, "RNTO final")
 	requireProtocolRename(t, srv, root, CompletedUploadProtocolFTP)
 }
 
@@ -118,6 +125,15 @@ type renameUploadReader func()
 func (r renameUploadReader) Read([]byte) (int, error) {
 	r()
 	return 0, io.EOF
+}
+
+func requireTemporaryUpload(t *testing.T, srv *Server, root, content string) {
+	t.Helper()
+	assertFTPUploadContents(t, root, ".upload", content)
+	if _, err := os.Stat(filepath.Join(root, "final")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected final path before retry: %v", err)
+	}
+	assertNoFTPUploadCompletion(t, srv.CompletedUploads())
 }
 
 func requireProtocolRename(t *testing.T, srv *Server, root, protocol string) {
@@ -133,7 +149,7 @@ func requireProtocolRename(t *testing.T, srv *Server, root, protocol string) {
 			t.Fatalf("rename event = %+v, want %+v", got, want)
 		}
 	default:
-		t.Fatal("successful upload did not publish the pending rename")
+		t.Fatal("successful rename retry did not publish completion")
 	}
 	assertNoFTPUploadCompletion(t, srv.CompletedUploads())
 }

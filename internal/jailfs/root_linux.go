@@ -126,13 +126,3 @@ func sameRootDirectory(first, second int) (bool, error) {
 	}
 	return firstStat.Dev == secondStat.Dev && firstStat.Ino == secondStat.Ino, nil
 }
-
-// Clone retains the authenticated root independently of its owner's lifetime.
-// The caller must Close the returned FS.
-func (j *FS) Clone() (*FS, error) {
-	fd, err := unix.FcntlInt(uintptr(j.rootFd), unix.F_DUPFD_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	return &FS{root: j.root, rootFd: fd}, nil
-}
