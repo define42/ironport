@@ -49,8 +49,8 @@ func TestNewServer(t *testing.T) {
 		t.Errorf("users len = %d; want 1", len(srv.users))
 	}
 	users["alice"] = UserInfo{Password: "changed", Root: "/tmp/changed"}
-	if got := srv.users["alice"].Password; got != "pw" {
-		t.Errorf("users map was not cloned; password = %q; want pw", got)
+	if !srv.users["alice"].checkPassword("pw") {
+		t.Error("changing the caller-owned map changed the server password")
 	}
 	if srv.sftpSigner != signer {
 		t.Error("sftpSigner not set correctly")
@@ -92,8 +92,8 @@ func TestNewServer_ClonesUsersMapAndAuthorizedKeys(t *testing.T) {
 	if !ok {
 		t.Fatal("server user map aliases caller-owned map")
 	}
-	if got.Password != "pw1" {
-		t.Fatalf("stored password = %q; want %q", got.Password, "pw1")
+	if !got.checkPassword("pw1") {
+		t.Fatal("server did not preserve the original password verifier")
 	}
 	if len(got.AuthorizedKeys) != 1 {
 		t.Fatalf("AuthorizedKeys length = %d; want 1", len(got.AuthorizedKeys))

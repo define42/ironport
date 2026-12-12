@@ -141,7 +141,7 @@ func observeJailRootWarningUpdate(srv *Server, conn *revisionConn, replacement U
 	user, exists := srv.users["alice"]
 	revision := srv.userRevisions["alice"]
 	srv.mu.Unlock()
-	if !exists || user.Root != replacement.Root || user.Password != replacement.Password || revision == before {
+	if !exists || user.Root != replacement.Root || !user.checkPassword(replacement.Password) || revision == before {
 		return fmt.Errorf("warning preceded publication: exists=%t root=%q revision=%d (previous %d)",
 			exists, user.Root, revision, before)
 	}
