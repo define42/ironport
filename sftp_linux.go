@@ -372,7 +372,7 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, fs *jailfs.FS, us
 func serveSFTPSubsystem(ch ssh.Channel, fs *jailfs.FS, username, clientIP string, canRead, canWrite bool, uploads chan<- CompletedUpload, tempExts []string, sftpAllowChown bool, handles ...*sessionHandleBudget) {
 	handlers := jailedHandlers(fs, username, clientIP, canRead, canWrite, uploads, tempExts, sftpAllowChown, handles...)
 
-	server := sftp.NewRequestServer(ch, handlers)
+	server := sftp.NewRequestServer(newAppendConn(ch), handlers)
 	defer func() { _ = server.Close() }()
 	if err := server.Serve(); err != nil && !errors.Is(err, io.EOF) {
 		log.Println("sftp serve:", err)
