@@ -99,6 +99,14 @@ func TestDirRewindKeepsRenamedDirectoryPinned(t *testing.T) {
 	if err := jfs.Close(); err != nil {
 		t.Fatal(err)
 	}
+	got, err := dir.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(filepath.Join(root, "moved"))
+	if err != nil || !os.SameFile(got, want) {
+		t.Fatalf("Stat after rename = %v, want moved directory %v (%v)", got, want, err)
+	}
 	if err := dir.Rewind(); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +147,9 @@ func TestDirEOFAndClose(t *testing.T) {
 		if n, err := dir.ReadInto(buffer); n != 0 || !errors.Is(err, os.ErrClosed) {
 			t.Fatalf("closed read = %d, %v; want ErrClosed", n, err)
 		}
+	}
+	if _, err := dir.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed Stat = %v; want ErrClosed", err)
 	}
 	if err := dir.Rewind(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("closed Rewind = %v; want ErrClosed", err)

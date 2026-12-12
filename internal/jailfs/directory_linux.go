@@ -31,6 +31,16 @@ func (j *FS) OpenDir(clientPath string) (*Dir, error) {
 	return &Dir{file: os.NewFile(uintptr(fd), j.FullPath(rel))}, nil
 }
 
+// Stat reads metadata from the retained directory without moving the cursor.
+func (d *Dir) Stat() (os.FileInfo, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.file == nil {
+		return nil, os.ErrClosed
+	}
+	return d.file.Stat()
+}
+
 // ReadInto fills entries with successive directory entries, reading names
 // in batches of at most 512. Metadata is read relative to the open directory
 // without following symlinks; entries whose metadata cannot be read are
