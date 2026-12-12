@@ -289,7 +289,7 @@ func (f *ftpSession) acceptDataConn() (net.Conn, error) {
 
 func (f *ftpSession) protectDataConn(ctx context.Context, dc net.Conn, setupDeadline time.Time) (net.Conn, error) {
 	f.dataMu.Lock()
-	if f.cancelled || f.controlReadClosed {
+	if f.cancelled || f.controlReadClosed || ctx.Err() != nil {
 		f.dataMu.Unlock()
 		_ = dc.Close()
 		return nil, net.ErrClosed
@@ -467,13 +467,23 @@ func (f *ftpSession) controlReaderClosed() {
 func (f *ftpSession) cancelDataOperations() {
 	f.dataMu.Lock()
 	f.cancelled = true
-	ln, dc, cancel := f.dataLn, f.dataConn, f.dataCancel
+	f.dataMu.Unlock()
+	f.abortDataSetup()
+}
+
+// abortDataSetup consumes the endpoint without revoking the session. Under
+// dataMu, either remove the endpoint before setup starts, cancel an in-flight
+// dial/handshake, or take ownership of an already accepted socket. A late
+// peer cannot register after cancellation (see protectDataConn).
+func (f *ftpSession) abortDataSetup() {
+	f.dataMu.Lock()
+	ln, dc := f.dataLn, f.dataConn
+	if f.dataCancel != nil {
+		f.dataCancel()
+	}
 	f.dataLn, f.dataConn, f.dataCancel = nil, nil, nil
 	f.dataAddr = nil
 	f.dataMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
 	if ln != nil {
 		_ = ln.Close()
 	}

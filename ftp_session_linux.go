@@ -29,6 +29,8 @@ var (
 	// errFTPDataProtectionRequired is returned when a require-TLS session tries
 	// to transfer data without first negotiating PBSZ followed by PROT P.
 	errFTPDataProtectionRequired = errors.New("PROT P required before data transfer")
+	// Only an explicit ABOR warrants the two-reply abort sequence during setup.
+	errFTPAbort = errors.New("FTP client requested ABOR")
 )
 
 // ftpErrMsg maps an internal error to a generic, client-safe FTP reply
@@ -102,7 +104,7 @@ type ftpSession struct {
 	cwd            string
 	dataLn         net.Listener
 	dataAddr       *net.TCPAddr
-	// dataMu protects setup resources shared with revocation and the reader.
+	// dataMu protects setup resources shared with cancellation and the reader.
 	dataMu            sync.Mutex
 	dataConn          net.Conn
 	dataCancel        context.CancelFunc
@@ -120,9 +122,8 @@ type ftpSession struct {
 	expectedUploadSize int64
 	// ctlMsg carries control-protocol lines from the reader goroutine to
 	// both the main command loop and any in-flight data transfer. Having
-	// a single producer/consumer pair makes ABOR mid-transfer possible:
-	// the transfer helper selects on this channel alongside the transfer
-	// goroutine's completion signal.
+	// a single consumer at a time lets the transfer watcher handle ABOR
+	// during both connection setup and the data copy.
 	ctlMsg chan ftpCtlMsg
 	// readerStop, when closed, asks the reader goroutine to exit without
 	// reporting the read error that the close triggers. AUTH TLS uses this

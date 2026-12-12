@@ -3,6 +3,7 @@
 package ironport
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,40 +18,106 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// runTransfer executes work on dc while watching the control connection
-// for ABOR. If ABOR arrives mid-transfer it closes dc (forcing work to
-// return), drains the worker, and reports aborted=true; the caller is
-// then responsible for the RFC 959 reply sequence (426 to the transfer
-// command, 226 to the ABOR). Control commands other than ABOR received
-// during a transfer are answered with 503 and the transfer continues.
-// A control-reader error or close also aborts the transfer so the
-// session can shut down cleanly; the main loop will observe the same
-// signal on its next receive from ctlMsg.
-func (f *ftpSession) runTransfer(dc net.Conn, work func() error) (aborted bool, transferErr error) {
-	done := make(chan error, 1)
-	go func() {
-		done <- work()
-	}()
-
-	for {
-		select {
-		case transferErr = <-done:
-			return false, transferErr
-		case msg, ok := <-f.ctlMsg:
-			if !ok || msg.err != nil {
-				_ = dc.Close()
-				transferErr = <-done
-				return true, transferErr
-			}
-			cmd, _ := parseFTPCommand(strings.TrimRight(msg.line, "\r\n"))
-			if cmd == "ABOR" {
-				_ = dc.Close()
-				transferErr = <-done
-				return true, transferErr
-			}
-			_ = f.reply(503, "transfer in progress")
+// startTransfer watches the control channel from the preliminary reply
+// through passive accept, active dial and any FTPS handshake. A cancelled
+// setup must never hand a connection to a caller that can open a destination.
+func (f *ftpSession) startTransfer() net.Conn {
+	if err := f.reply(150, "opening data connection"); err != nil {
+		return nil
+	}
+	var dc net.Conn
+	controlErr, err := f.runTransferStep(f.abortDataSetup, func() error {
+		var err error
+		dc, err = f.acceptDataConn()
+		return err
+	})
+	// Setup and a queued ABOR can be ready in the same select. Check the
+	// queue after joining the watcher, stopping at the first abort so the
+	// next command stays queued for the main loop.
+	if controlErr == nil {
+		controlErr = f.checkSetupControl()
+		if controlErr != nil {
+			f.abortDataSetup()
 		}
 	}
+	if controlErr != nil {
+		if errors.Is(controlErr, errFTPAbort) {
+			f.replyAborted()
+		}
+		return nil
+	}
+	if err != nil {
+		_ = f.reply(425, ftpErrMsg(err))
+		return nil
+	}
+	return dc
+}
+
+// Only the watcher consumes control messages during a step. Join it before
+// replying or starting the next step, including if a TLS callback panics.
+func (f *ftpSession) runTransferStep(interrupt func(), work func() error) (controlErr, workErr error) {
+	stop := make(chan struct{})
+	done := make(chan error)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			case msg, ok := <-f.ctlMsg:
+				if err := f.transferControl(msg, ok); err != nil {
+					interrupt()
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		controlErr = <-done
+	}()
+	return nil, work()
+}
+
+func (f *ftpSession) checkSetupControl() error {
+	for {
+		select {
+		case msg, ok := <-f.ctlMsg:
+			if err := f.transferControl(msg, ok); err != nil {
+				return err
+			}
+		default:
+			// Revocation and EOF can close a just-accepted connection
+			// before the reader has delivered an error to ctlMsg.
+			f.dataMu.Lock()
+			defer f.dataMu.Unlock()
+			if f.cancelled || f.controlReadClosed {
+				return net.ErrClosed
+			}
+			return nil
+		}
+	}
+}
+
+func (f *ftpSession) transferControl(msg ftpCtlMsg, ok bool) error {
+	if !ok {
+		return net.ErrClosed
+	}
+	if msg.err != nil {
+		return msg.err
+	}
+	cmd, _ := parseFTPCommand(strings.TrimRight(msg.line, "\r\n"))
+	if cmd == "ABOR" {
+		return errFTPAbort
+	}
+	return f.reply(503, "transfer in progress")
+}
+
+// Closing the established socket interrupts a blocked read or write.
+func (f *ftpSession) runTransfer(dc net.Conn, work func() error) (bool, error) {
+	controlErr, err := f.runTransferStep(func() { _ = dc.Close() }, work)
+	return controlErr != nil, err
 }
 
 // replyAborted emits the RFC 959 two-message sequence for a transfer that
@@ -74,12 +141,8 @@ func (f *ftpSession) cmdList(arg string, namesOnly bool) {
 		return
 	}
 
-	if err := f.reply(150, "opening data connection"); err != nil {
-		return
-	}
-	dc, err := f.acceptDataConn()
-	if err != nil {
-		_ = f.reply(425, ftpErrMsg(err))
+	dc := f.startTransfer()
+	if dc == nil {
 		return
 	}
 	defer closeDataConn(dc)
@@ -194,12 +257,8 @@ func (f *ftpSession) cmdRetr(arg string) {
 		}
 	}
 
-	if err := f.reply(150, "opening data connection"); err != nil {
-		return
-	}
-	dc, err := f.acceptDataConn()
-	if err != nil {
-		_ = f.reply(425, ftpErrMsg(err))
+	dc := f.startTransfer()
+	if dc == nil {
 		return
 	}
 	defer closeDataConn(dc)
@@ -236,19 +295,15 @@ func (f *ftpSession) cmdStor(arg string, appendMode bool) {
 	}
 	ftpPath := f.cleanPath(arg)
 
-	if err := f.reply(150, "opening data connection"); err != nil {
-		return
-	}
-	dc, err := f.acceptDataConn()
-	if err != nil {
-		_ = f.reply(425, ftpErrMsg(err))
+	dc := f.startTransfer()
+	if dc == nil {
 		return
 	}
 	defer closeDataConn(dc)
 
 	// O_CREATE/O_TRUNC can change the destination before any bytes arrive.
-	// Open only after the data peer and, for FTPS, the control-session TLS
-	// binding are validated, so failed setup leaves the destination untouched.
+	// startTransfer validates the data peer and FTPS binding and handles
+	// queued aborts before handing off the connection.
 	file, ok := f.openUploadFile(ftpPath, appendMode, restartOffset)
 	if !ok {
 		return
@@ -433,12 +488,8 @@ func (f *ftpSession) cmdMLSD(arg string) {
 		return
 	}
 
-	if err := f.reply(150, "opening data connection"); err != nil {
-		return
-	}
-	dc, err := f.acceptDataConn()
-	if err != nil {
-		_ = f.reply(425, ftpErrMsg(err))
+	dc := f.startTransfer()
+	if dc == nil {
 		return
 	}
 	defer closeDataConn(dc)
