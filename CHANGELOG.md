@@ -8,6 +8,10 @@ and patch releases; breaking API changes require a major version bump.
 
 ## Unreleased
 
+- FTP and FTPS now honor `ABOR` during data connection setup. Aborting
+  `STOR` or `APPE` at this stage preserves existing files and prevents
+  creation of empty files even if a data connection arrives late.
+
 - SFTP `FSTAT` now reads metadata from the open file or directory. Previously,
   replacing the original path with a smaller file could cause a client seeking
   to the end of the open file to overwrite existing data.

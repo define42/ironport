@@ -399,10 +399,14 @@ operations.
 
 For `STOR` and `APPE`, the server sends `150` and validates the data
 connection, including FTPS session binding, before creating or truncating the
-destination. Failed data setup leaves existing files unchanged and creates no
-new file. Destination-open errors (`550`) and invalid restart offsets (`554`)
-are reported after `150` and successful data setup; the data connection is
-then closed and no upload-completion event is emitted.
+destination. If setup fails or the server receives `ABOR` during setup,
+existing files stay unchanged and no new file is created. Destination-open
+errors (`550`) and invalid restart offsets (`554`) follow successful setup.
+
+`ABOR` interrupts a pending passive accept, active dial, or FTPS data
+handshake. The server replies `426` for the interrupted transfer, then
+`226` for `ABOR`. Failed and aborted uploads emit no `CompletedUpload`.
+Once the destination is open, aborting does not roll back changes to it.
 
 FTP and FTPS clients can read modification times with `MDTM` or the `modify`
 fact in `MLST`/`MLSD`, and can set file modification times with `MFMT
