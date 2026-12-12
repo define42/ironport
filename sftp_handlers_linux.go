@@ -47,6 +47,7 @@ func sanitizeSFTPErr(err error) error {
 type jail struct {
 	handles *sessionHandleBudget
 	stats   *sftpHandleStats
+	tracker *uploadTracker
 	// fs is opened during authentication. The SSH connection shares it across
 	// all SFTP channels and closes it after every channel finishes. FTP sessions
 	// likewise own their authenticated filesystem until session teardown.
@@ -98,10 +99,8 @@ func (j jail) Fileread(r *sftp.Request) (reader io.ReaderAt, err error) {
 // signalling that the upload is complete. The sftp request server calls Close()
 // on the returned io.WriterAt when it detects an io.Closer.
 //
-// If the uploaded filename ends with one of tempExts (e.g. ".tmp", ".writing"),
-// the file is considered still in progress and no notification is sent on
-// uploads; the completion notification will instead be emitted when the client
-// renames the file to its final name (see jail.Filecmd "Rename").
+// A temporary name requires both a final rename and successful close.
+// The server's upload tracker handles a rename that precedes Close.
 //
 // Write errors and transfer aborts are recorded through TransferError so Close
 // does not announce a failed upload on CompletedUploads. pkg/sftp invokes
@@ -110,6 +109,7 @@ func (j jail) Fileread(r *sftp.Request) (reader io.ReaderAt, err error) {
 type writeLogger struct {
 	*os.File
 
+	upload       *activeUpload
 	filepath     string
 	fullFilepath string
 	username     string
@@ -159,11 +159,12 @@ func (w *writeLogger) Close() (err error) {
 	w.mu.Lock()
 	transferErr := w.transferErr
 	w.mu.Unlock()
+	announce := w.upload.finish(err == nil && transferErr == nil)
 	if transferErr != nil {
 		log.Printf("upload interrupted: %q: %v; not announcing on CompletedUploads", w.filepath, transferErr)
 		return err
 	}
-	if err == nil {
+	if announce {
 		log.Printf("upload complete: %q", w.filepath)
 		if shouldDeferCompletion(w.filepath, w.tempExts) {
 			// File is still considered "in progress"; defer notification
@@ -252,21 +253,24 @@ func (j jail) openWriter(r *sftp.Request, accessMode int) (writer *budgetWriter,
 		return nil, err
 	}
 	var f *os.File
+	var upload *activeUpload
 	defer func() {
 		if writer == nil {
 			if f != nil {
 				_ = f.Close()
+				upload.finish(false)
 			}
 			release()
 		}
 	}()
-	f, err = j.fs.OpenWrite(r.Filepath, openFlags, 0o600)
+	f, upload, err = j.tracker.open(j.fs, r.Filepath, openFlags, 0o600)
 	if err != nil {
 		return nil, sanitizeSFTPErr(err)
 	}
 	release = j.stats.bind(r, f.Stat, release)
 	return &budgetWriter{writeLogger: &writeLogger{
 		File:         f,
+		upload:       upload,
 		filepath:     clientPath,
 		fullFilepath: j.fs.FullPath(clientPath),
 		username:     j.username,
@@ -324,29 +328,19 @@ func (j jail) Filecmd(r *sftp.Request) (err error) {
 		if hasCRLF(r.Target) {
 			return syscall.EINVAL
 		}
-		if err := j.fs.Rename(r.Filepath, r.Target); err != nil {
-			return sanitizeSFTPErr(err)
-		}
-		// If a file with a "still being written" extension is renamed to a
-		// final (non-temp) name, treat the rename as the moment the upload
-		// completes and announce the new SFTP path on uploads.
-		oldClientPath := cleanSFTPClientPath(r.Filepath)
-		newClientPath := cleanSFTPClientPath(r.Target)
-		destInfo, _ := j.fs.Stat(r.Target)
-		maybeAnnounceTempRename(j.uploads, j.tempExts, oldClientPath, destInfo, CompletedUpload{
+		return sanitizeSFTPErr(j.tracker.rename(j.fs, j.uploads, j.tempExts, cleanSFTPClientPath(r.Filepath), CompletedUpload{
 			Username:     j.username,
 			FullFilePath: j.fs.FullPath(r.Target),
-			FilePath:     newClientPath,
+			FilePath:     cleanSFTPClientPath(r.Target),
 			ClientIP:     j.clientIP,
 			Protocol:     CompletedUploadProtocolSFTP,
-		})
-		return nil
+		}))
 
 	case "Rmdir":
 		return sanitizeSFTPErr(j.fs.Rmdir(r.Filepath))
 
 	case "Remove":
-		return sanitizeSFTPErr(j.fs.Remove(r.Filepath))
+		return sanitizeSFTPErr(j.tracker.remove(j.fs, r.Filepath))
 
 	case "Mkdir":
 		if hasCRLF(r.Filepath) {
@@ -463,29 +457,6 @@ func (j jail) applyTimes(r *sftp.Request, flags sftp.FileAttrFlags, attrs *sftp.
 		}
 	}
 	return nil
-}
-
-func jailedHandlers(fs *jailfs.FS, username, clientIP string, canRead, canWrite bool, uploads chan<- CompletedUpload, tempExts []string, sftpAllowChown bool, handles ...*sessionHandleBudget) sftp.Handlers {
-	j := jail{
-		stats:          &sftpHandleStats{},
-		fs:             fs,
-		username:       username,
-		clientIP:       clientIP,
-		canRead:        canRead,
-		canWrite:       canWrite,
-		uploads:        uploads,
-		tempExts:       tempExts,
-		sftpAllowChown: sftpAllowChown,
-	}
-	if len(handles) > 0 {
-		j.handles = handles[0]
-	}
-	return sftp.Handlers{
-		FileGet:  j,
-		FilePut:  j,
-		FileCmd:  j,
-		FileList: j,
-	}
 }
 
 type fileInfoLister struct{ infos []os.FileInfo }

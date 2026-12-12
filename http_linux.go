@@ -332,11 +332,14 @@ func (s *Server) storeUploadPart(jfs *jailfs.FS, p *multipart.Part, username, cl
 		log.Printf("upload failed protocol=http user=%q path=%q: create parent dirs: %q", username, clientPath, err.Error())
 		return uploadResult{path: clientPath, serverErr: true}
 	}
-	if err := streamToJailFile(jfs, clientPath, p); err != nil {
+	announce, err := s.streamToJailFile(jfs, clientPath, p)
+	if err != nil {
 		log.Printf("upload interrupted protocol=http user=%q path=%q: %q", username, clientPath, err.Error())
 		return uploadResult{path: clientPath, serverErr: true}
 	}
-	s.announceHTTPUpload(username, clientIP, clientPath, jfs.FullPath(clientPath))
+	if announce {
+		s.announceHTTPUpload(username, clientIP, clientPath, jfs.FullPath(clientPath))
+	}
 	return uploadResult{path: clientPath, stored: true}
 }
 
@@ -427,16 +430,22 @@ func sanitizeUploadPath(rawFilename string) (clientPath string, ok bool) {
 // overwriting any existing file (the same create/truncate semantics as an
 // SFTP/FTP STOR). The destination is opened through the jail's openat2 path so
 // symlink components and traversal are rejected by the kernel.
-func streamToJailFile(jfs *jailfs.FS, clientPath string, src io.Reader) error {
-	f, err := jfs.OpenWrite(clientPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, httpUploadFilePerm)
+func (s *Server) streamToJailFile(jfs *jailfs.FS, clientPath string, src io.Reader) (announce bool, err error) {
+	f, upload, err := s.uploadTracker.open(jfs, clientPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, httpUploadFilePerm)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if _, err := io.Copy(f, src); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
+	copied := false
+	defer func() {
+		closeErr := f.Close()
+		if err == nil {
+			err = closeErr
+		}
+		announce = upload.finish(copied && err == nil)
+	}()
+	_, err = io.Copy(f, src)
+	copied = err == nil
+	return false, err
 }
 
 // announceHTTPUpload publishes the CompletedUpload event for a successful HTTP

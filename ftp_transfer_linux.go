@@ -304,10 +304,16 @@ func (f *ftpSession) cmdStor(arg string, appendMode bool) {
 	// O_CREATE/O_TRUNC can change the destination before any bytes arrive.
 	// startTransfer validates the data peer and FTPS binding and handles
 	// queued aborts before handing off the connection.
-	file, ok := f.openUploadFile(ftpPath, appendMode, restartOffset)
-	if !ok {
+	file, upload := f.openUploadFile(ftpPath, appendMode, restartOffset)
+	if file == nil {
 		return
 	}
+	defer func() {
+		if file != nil { // An interrupted handler must also retire its writer.
+			_ = file.Close()
+			upload.finish(false)
+		}
+	}()
 
 	// When resuming a STOR via REST, ALLO carried the total file size but
 	// only the bytes from restartOffset onward travel on this transfer;
@@ -319,18 +325,24 @@ func (f *ftpSession) cmdStor(arg string, appendMode bool) {
 
 	log.Printf("upload protocol=ftp path=%q", ftpPath)
 	written, aborted, copyErr, closeErr := f.runUploadCopy(dc, file)
-	if !f.finalizeUploadStatus(ftpPath, written, expectedSize, aborted, copyErr, closeErr) {
+	file = nil // runUploadCopy closed it.
+	// Retire the writer before a control reply can block the session.
+	success := !aborted && copyErr == nil && closeErr == nil && (expectedSize <= 0 || written == expectedSize)
+	if upload.finish(success) {
+		f.announceUpload(ftpPath, f.fs.FullPath(ftpPath))
+	}
+	if !success {
+		f.replyUploadFailure(ftpPath, written, expectedSize, aborted, copyErr, closeErr)
 		return
 	}
-	f.announceUpload(ftpPath, f.fs.FullPath(ftpPath))
 	_ = f.reply(226, "transfer complete")
 }
 
 // openUploadFile opens the destination file for STOR/APPE with the
 // appropriate O_TRUNC/O_APPEND semantics and applies the restart offset (for
 // REST + STOR). It sends the appropriate FTP reply on any error and returns
-// ok=false when the caller should bail out.
-func (f *ftpSession) openUploadFile(ftpPath string, appendMode bool, restartOffset int64) (*os.File, bool) {
+// a nil file when the caller should bail out.
+func (f *ftpSession) openUploadFile(ftpPath string, appendMode bool, restartOffset int64) (*os.File, *activeUpload) {
 	flags := os.O_CREATE | os.O_WRONLY
 	switch {
 	case appendMode:
@@ -341,17 +353,20 @@ func (f *ftpSession) openUploadFile(ftpPath string, appendMode bool, restartOffs
 		flags |= os.O_TRUNC
 	}
 
-	file, err := f.fs.OpenWrite(ftpPath, flags, 0o600)
+	file, upload, err := f.server.uploadTracker.open(f.fs, ftpPath, flags, 0o600)
 	if err != nil {
 		_ = f.reply(550, ftpErrMsg(err))
-		return nil, false
+		return nil, nil
 	}
 	if restartOffset > 0 && !appendMode {
-		if !f.applyRestartOffset(file, restartOffset) {
-			return nil, false
+		if code, message := applyRestartOffset(file, restartOffset); code != 0 {
+			_ = file.Close()
+			upload.finish(false)
+			_ = f.reply(code, message)
+			return nil, nil
 		}
 	}
-	return file, true
+	return file, upload
 }
 
 // runUploadCopy performs the STOR data-channel copy and returns the byte
@@ -362,7 +377,7 @@ func (f *ftpSession) openUploadFile(ftpPath string, appendMode bool, restartOffs
 // only an explicit size hint (ALLO) can detect a short upload in that case.
 // Protected uploads additionally require TLS close_notify: ftpsDataTransport
 // turns raw transport EOF into an error before crypto/tls can treat it as a
-// clean end of stream. finalizeUploadStatus enforces the size hint when set.
+// clean end of stream. cmdStor enforces the size hint when set.
 func (f *ftpSession) runUploadCopy(dc net.Conn, file *os.File) (written int64, aborted bool, copyErr, closeErr error) {
 	idleDC := &netconn.IdleConn{Conn: dc}
 	idleDC.SetReadTimeout(ftpDataIdleTimeout)
@@ -375,10 +390,8 @@ func (f *ftpSession) runUploadCopy(dc net.Conn, file *os.File) (written int64, a
 	return written, aborted, copyErr, closeErr
 }
 
-// finalizeUploadStatus inspects the outcome of an upload and, on failure,
-// sends the appropriate FTP reply and returns false. It returns true only
-// when the upload should be announced as a successful CompletedUpload.
-func (f *ftpSession) finalizeUploadStatus(ftpPath string, written, expectedSize int64, aborted bool, copyErr, closeErr error) bool {
+// replyUploadFailure reports the first failure of an unsuccessful transfer.
+func (f *ftpSession) replyUploadFailure(ftpPath string, written, expectedSize int64, aborted bool, copyErr, closeErr error) {
 	switch {
 	case aborted:
 		log.Printf("upload aborted protocol=ftp path=%q bytes=%d", ftpPath, written)
@@ -389,40 +402,26 @@ func (f *ftpSession) finalizeUploadStatus(ftpPath string, written, expectedSize 
 	case closeErr != nil:
 		log.Printf("upload interrupted protocol=ftp path=%q close: %v", ftpPath, closeErr)
 		_ = f.reply(451, ftpErrMsg(closeErr))
-	case expectedSize > 0 && written != expectedSize:
+	default:
 		log.Printf("upload size mismatch protocol=ftp path=%q expected=%d got=%d", ftpPath, expectedSize, written)
 		_ = f.reply(551, fmt.Sprintf("expected %d bytes, received %d", expectedSize, written))
-	default:
-		return true
 	}
-	return false
 }
 
-// applyRestartOffset positions an open upload file at restartOffset for
-// resumed transfers. It rejects offsets beyond the current end-of-file
-// (which would otherwise produce a sparse hole that reads back as NULs and
-// silently corrupts the upload), closes the file and sends the appropriate
-// FTP reply on any error, and returns true only when the file is ready for
-// the data copy.
-func (f *ftpSession) applyRestartOffset(file *os.File, restartOffset int64) bool {
-	st, statErr := file.Stat()
-	if statErr != nil {
-		_ = file.Close()
-		_ = f.reply(550, ftpErrMsg(statErr))
-		return false
+// applyRestartOffset rejects offsets beyond EOF to avoid creating sparse
+// holes. On failure the caller closes the file before sending the reply.
+func applyRestartOffset(file *os.File, restartOffset int64) (int, string) {
+	st, err := file.Stat()
+	if err != nil {
+		return 550, ftpErrMsg(err)
 	}
 	if restartOffset > st.Size() {
-		offset, size := restartOffset, st.Size()
-		_ = file.Close()
-		_ = f.reply(554, fmt.Sprintf("restart offset %d exceeds file size %d", offset, size))
-		return false
+		return 554, fmt.Sprintf("restart offset %d exceeds file size %d", restartOffset, st.Size())
 	}
 	if _, err := file.Seek(restartOffset, io.SeekStart); err != nil {
-		_ = file.Close()
-		_ = f.reply(550, ftpErrMsg(err))
-		return false
+		return 550, ftpErrMsg(err)
 	}
-	return true
+	return 0, ""
 }
 
 // announceUpload publishes the CompletedUpload event for a successful STOR.

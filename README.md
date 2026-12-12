@@ -17,7 +17,7 @@ A production-ready, embeddable SFTP server and FTP server library for Go with a 
 - **Dynamic user management** — add, remove, and update users and their authorized keys at runtime without restarting the server
 - **Upload notifications** — a buffered `CompletedUploads()` stream delivers a `CompletedUpload` struct (protocol — `SFTP`, `FTP`, or `HTTP` — username, full on-disk path, jail-relative path, and client IP) for every successfully closed upload
 - **Auth notifications** — a buffered `AuthEvents()` stream delivers `LoginSuccess`, `LoginFailed`, and `Logout` events for SFTP and FTP sessions; HTTP uploads emit `LoginSuccess`/`LoginFailed` per authenticated request
-- **Temp-file aware completion** — optionally set `TempExtensions` on the config (for example, `.tmp`, `.writing`) to suppress completion notifications for temporary upload names and emit the notification when the file is renamed to a non-temp name. Dotfiles (names beginning with `.`) are always treated as temporary in the same way
+- **Temp-file aware completion** — dotfiles and names matching `TempExtensions` (for example, `.tmp` or `.writing`) wait for both a final rename and successful upload completion
 - **Graceful shutdown** — `Close()` stops the listener immediately and lets in-flight sessions finish on their own. `Shutdown(ctx)` stops the listener AND waits for in-flight sessions to finish, force-closing any that remain when `ctx` expires
 - **Thread-safe runtime APIs** — user-management helpers and listener lifecycle methods are safe to call while the server is running
 - **Resource limits** — finite caps on connections, SSH channels, SFTP handles, passive FTP listeners, and concurrent HTTP requests, with absolute login deadlines and shared authentication throttling
@@ -176,13 +176,11 @@ Read authentication and logout notifications from the receive-only
 `AuthEvents()` stream. The underlying channel is internal and follows the same
 non-blocking, caller-drained behavior as `CompletedUploads()`.
 
-### Deferring completion notifications until final rename
+### Deferring completion notifications for temporary files
 
-Many clients upload to a temporary filename first (for example `file.txt.tmp`
-or `file.txt.writer`)
-and rename to the final filename only after the upload is fully complete.
-Configure `TempExtensions` to emit `CompletedUploads()` events at that final
-rename boundary:
+Many clients upload to a temporary filename such as `file.txt.tmp`, optionally
+set its modification time, then rename it to `file.txt`. Configure the
+temporary extensions used by your clients in `TempExtensions`.
 
 ```go
 config := ironport.DefaultConfig()
@@ -192,18 +190,22 @@ config.TempExtensions = []string{".tmp", ".writing", ".writer"}
 srv := ironport.NewServer(config)
 ```
 
-With this setting:
+Extension matching is case-insensitive. Dotfiles such as `.in-progress`
+always count as temporary, even with no configured extensions. Only regular
+files qualify for completion events.
 
-- uploads that close with a temp extension are not announced yet
-- clients may set the modification time on the temp file with SFTP `Chtimes`
-- renaming from a temp extension to a non-temp name emits the completion event
+- **Close first.** Renaming a closed temporary file to a final name immediately
+  queues a `CompletedUpload` for the final path.
+- **Rename first.** The rename succeeds immediately and the writer can keep
+  writing. The event waits for the last writer to close successfully. A failed
+  or aborted upload suppresses the pending event. Moving the file back to a
+  temporary name, deleting it, or replacing it also cancels that destination.
 
-In addition to configured temp extensions, files whose name begins with a dot
-(for example `.in-progress` or `.foo.txt`) are always treated as in-progress:
-their completion notification is deferred until the file is renamed to a
-non-dot, non-temp name. This applies even when `TempExtensions` is empty. Only
-renames whose destination is a regular file are announced, so renaming a hidden
-directory (for example `.staging` to `staging`) never emits a completion event.
+One `Server` tracks writers by device and inode across SFTP, FTP/FTPS and
+HTTP sessions. The event identifies the account, client and protocol that
+performed the rename. Each pending final name retains one jail-root descriptor
+to verify the file identity at close, even if the renaming session disconnects.
+Writers in other server instances or external processes are outside this tracking.
 
 ### Pinning SSH algorithms
 
@@ -554,11 +556,9 @@ The endpoint accepts one or more files per request:
   outcome (`stored <path>` / `failed <path> (<reason>)`), so a partial failure
   is never silent. Files that did store are kept.
 
-`TempExtensions` and dotfile handling apply exactly as they do for SFTP/FTP: an
-upload whose name ends in a configured temp extension, or begins with a dot, is
-written but its completion is deferred. Because a single HTTP request has no
-later rename step, such a deferred upload is only announced if the file is later
-renamed to a final name over SFTP/FTP.
+HTTP follows the same temporary-file rules. A dotfile or a name matching
+`TempExtensions` needs a final rename over SFTP or FTP. If that happens
+during the HTTP upload, the event waits for the upload to finish successfully.
 
 A quick upload with `curl`:
 

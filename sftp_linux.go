@@ -289,7 +289,12 @@ func (s *Server) serveSSHChannels(chans <-chan ssh.NewChannel, fs *jailfs.FS, us
 	var sessionWG sync.WaitGroup
 	defer sessionWG.Wait()
 	sessionSlots := make(chan struct{}, positiveLimit(s.sshMaxChannels, defaultSSHMaxChannels))
-	handles := &sessionHandleBudget{owner: &s.sftpHandles, username: user}
+	j := jail{
+		fs: fs, username: user, clientIP: clientIP, canRead: canRead, canWrite: canWrite,
+		uploads: uploads, tempExts: tempExts, sftpAllowChown: sftpAllowChown,
+		handles: &sessionHandleBudget{owner: &s.sftpHandles, username: user},
+		tracker: &s.uploadTracker,
+	}
 
 	for newCh := range chans {
 		if newCh.ChannelType() != "session" {
@@ -313,18 +318,18 @@ func (s *Server) serveSSHChannels(chans <-chan ssh.NewChannel, fs *jailfs.FS, us
 
 		sessionWG.Go(func() {
 			defer func() { <-sessionSlots }()
-			handleSession(ch, inReqs, fs, user, clientIP, canRead, canWrite, uploads, tempExts, sftpAllowChown, handles)
+			j.handleSession(ch, inReqs)
 		})
 	}
 }
 
-func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, fs *jailfs.FS, username, clientIP string, canRead, canWrite bool, uploads chan<- CompletedUpload, tempExts []string, sftpAllowChown bool, handles ...*sessionHandleBudget) {
+func (j jail) handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request) {
 	var requestWG sync.WaitGroup
 	// Close the channel before waiting for its request stream to finish. Keep
 	// the session slot occupied until the drainer exits, even after a panic.
 	defer requestWG.Wait()
 	defer func() {
-		recoverSFTPSessionPanic(username, clientIP, recover())
+		recoverSFTPSessionPanic(j.username, j.clientIP, recover())
 		_ = ch.Close()
 	}()
 
@@ -357,7 +362,7 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, fs *jailfs.FS, us
 			// return rather than accumulating inside this for/switch — a
 			// defer placed directly in this case would survive across loop
 			// iterations if the trailing `return` were ever removed.
-			serveSFTPSubsystem(ch, fs, username, clientIP, canRead, canWrite, uploads, tempExts, sftpAllowChown, handles...)
+			j.serveSFTPSubsystem(ch)
 			return
 
 		default:
@@ -369,9 +374,10 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, fs *jailfs.FS, us
 // serveSFTPSubsystem runs one channel against the connection's authenticated
 // jail. The connection retains that jail until every channel has finished.
 // Callers must already have replied to the "subsystem" request before invoking it.
-func serveSFTPSubsystem(ch ssh.Channel, fs *jailfs.FS, username, clientIP string, canRead, canWrite bool, uploads chan<- CompletedUpload, tempExts []string, sftpAllowChown bool, handles ...*sessionHandleBudget) {
-	handlers := jailedHandlers(fs, username, clientIP, canRead, canWrite, uploads, tempExts, sftpAllowChown, handles...)
-
+func (j jail) serveSFTPSubsystem(ch ssh.Channel) {
+	// Each channel owns its handle table. Uploads are tracked across channels.
+	j.stats = &sftpHandleStats{}
+	handlers := sftp.Handlers{FileGet: j, FilePut: j, FileCmd: j, FileList: j}
 	server := sftp.NewRequestServer(newAppendConn(ch), handlers)
 	defer func() { _ = server.Close() }()
 	if err := server.Serve(); err != nil && !errors.Is(err, io.EOF) {

@@ -188,7 +188,7 @@ func TestHandleSession_RecoversFromPanic(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			handleSession(ch, inReqs, j.fs, "testuser", "127.0.0.1", true, true, make(chan CompletedUpload, 1), nil, false)
+			j.handleSession(ch, inReqs)
 		}()
 		synctest.Wait()
 		select {
