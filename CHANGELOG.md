@@ -8,6 +8,10 @@ and patch releases; breaking API changes require a major version bump.
 
 ## Unreleased
 
+- SFTP `FSTAT` now reads metadata from the open file or directory. Previously,
+  replacing the original path with a smaller file could cause a client seeking
+  to the end of the open file to overwrite existing data.
+
 - Fixed silent data reordering when SFTP clients pipeline writes to the
   same append handle. Both write-only and read/write handles now append
   data in the order the server receives the requests.
@@ -25,12 +29,10 @@ and patch releases; breaking API changes require a major version bump.
   command parsing and filesystem operations. `LIST`, `NLST`, and `STAT` retain
   the full pathname after optional flags; `--` ends option parsing.
 
-- SFTP `FSETSTAT` is now rejected before mutation because the pinned request
-  server dispatches it using the original pathname instead of the retained
-  handle. Writable sessions receive `SSH_FX_OP_UNSUPPORTED`; existing account
-  permission checks still apply. This prevents a rename and replacement from
-  redirecting handle attribute updates to a different file. Pathname `SETSTAT`
-  remains supported.
+- SFTP `FSETSTAT` is now rejected before mutation. Writable sessions receive
+  `SSH_FX_OP_UNSUPPORTED` and existing account permission checks still apply.
+  This prevents a rename and replacement from redirecting handle attribute
+  updates to a different file. Pathname `SETSTAT` remains supported.
 
 - SFTP sessions now drain and reject subsequent SSH channel requests for the
   lifetime of the channel, preventing authenticated clients from filling the

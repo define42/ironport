@@ -46,6 +46,7 @@ func sanitizeSFTPErr(err error) error {
 
 type jail struct {
 	handles *sessionHandleBudget
+	stats   *sftpHandleStats
 	// fs is opened during authentication. The SSH connection shares it across
 	// all SFTP channels and closes it after every channel finishes. FTP sessions
 	// likewise own their authenticated filesystem until session teardown.
@@ -90,7 +91,7 @@ func (j jail) Fileread(r *sftp.Request) (reader io.ReaderAt, err error) {
 	if err != nil {
 		return nil, sanitizeSFTPErr(err)
 	}
-	return &budgetReader{File: f, release: release}, nil
+	return &budgetReader{File: f, release: j.stats.bind(r, f.Stat, release)}, nil
 }
 
 // writeLogger wraps an *os.File and logs the filename when the file is closed,
@@ -263,10 +264,11 @@ func (j jail) openWriter(r *sftp.Request, accessMode int) (writer *budgetWriter,
 	if err != nil {
 		return nil, sanitizeSFTPErr(err)
 	}
+	release = j.stats.bind(r, f.Stat, release)
 	return &budgetWriter{writeLogger: &writeLogger{
 		File:         f,
 		filepath:     clientPath,
-		fullFilepath: j.fs.FullPath(r.Filepath),
+		fullFilepath: j.fs.FullPath(clientPath),
 		username:     j.username,
 		clientIP:     j.clientIP,
 		uploads:      j.uploads,
@@ -308,13 +310,9 @@ func (j jail) Filecmd(r *sftp.Request) (err error) {
 	}
 	switch r.Method {
 	case "Setstat":
-		// pkg/sftp v1.13.12 dispatches FSETSTAT as a fresh Setstat request
-		// containing only the handle's original pathname, without a context.
-		// Pathname SETSTAT requests have a cancellable context. Fail closed
-		// when that context is absent: reopening the saved path could mutate
-		// a replacement after the opened file was renamed or removed. Keep
-		// the protocol regression tests when updating pkg/sftp; safely
-		// supporting FSETSTAT requires access to its retained file handle.
+		// pkg/sftp dispatches FSETSTAT without a cancellable context.
+		// The handle binding supports metadata reads only. Never pass its
+		// private key to the pathname mutation helpers.
 		if r.Context().Done() == nil {
 			return sftp.ErrSSHFxOpUnsupported
 		}
@@ -388,12 +386,12 @@ func (j jail) Filelist(r *sftp.Request) (lister sftp.ListerAt, err error) {
 		if err != nil {
 			return nil, sanitizeSFTPErr(err)
 		}
-		return &budgetLister{ListerAt: &directoryLister{dir: dir}, release: release}, nil
+		return &budgetLister{ListerAt: &directoryLister{dir: dir}, release: j.stats.bind(r, dir.Stat, release)}, nil
 	case "Stat", "Lstat":
 		// Under the no-symlink policy Stat and Lstat are equivalent: the
 		// kernel rejects any symlink in the path lookup, so the entry being
 		// described is never a symlink.
-		st, err := j.fs.Stat(r.Filepath)
+		st, err := j.stat(r)
 		if err != nil {
 			return nil, sanitizeSFTPErr(err)
 		}
@@ -469,6 +467,7 @@ func (j jail) applyTimes(r *sftp.Request, flags sftp.FileAttrFlags, attrs *sftp.
 
 func jailedHandlers(fs *jailfs.FS, username, clientIP string, canRead, canWrite bool, uploads chan<- CompletedUpload, tempExts []string, sftpAllowChown bool, handles ...*sessionHandleBudget) sftp.Handlers {
 	j := jail{
+		stats:          &sftpHandleStats{},
 		fs:             fs,
 		username:       username,
 		clientIP:       clientIP,

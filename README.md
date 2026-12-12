@@ -27,12 +27,15 @@ A production-ready, embeddable SFTP server and FTP server library for Go with a 
 - **Empty-password protection** — users whose stored `Password` is empty cannot authenticate via password, and empty supplied passwords are always rejected
 - **Chown opt-in** — pathname `Setstat` requests that try to change file ownership (uid/gid) are rejected with a permission error unless `SftpAllowChown` is explicitly set to `true` on the config. Symlink creation by clients is always refused, while SFTP access/modification time changes (`Chtimes`) are applied through the same fd-relative jail policy.
 
+For users with read permission, SFTP `FSTAT` reads metadata from the open file
+or directory even after a rename, unlink, or replacement at the original path.
+This keeps `sftp.File.Stat` and `sftp.File.Seek` with `io.SeekEnd` tied to the
+open file. Pathname `STAT` and `LSTAT` describe the current directory entry.
+
 For users with write permission, SFTP attribute updates through an open handle
 (`FSETSTAT`, including `sftp.File.Truncate`, `Chmod`, and `Chown`) return
 `SSH_FX_OP_UNSUPPORTED`. Read-only users retain the existing permission denial.
-The pinned `pkg/sftp` request server dispatches them using the original pathname,
-which could identify a different file after a rename or replacement. Pathname
-`SETSTAT` operations, such as `sftp.Client.Truncate`, `Chmod`, `Chown`, and
+Pathname `SETSTAT` operations, such as `sftp.Client.Truncate`, `Chmod`, `Chown`, and
 `Chtimes`, remain supported subject to the user's write permission and ownership
 policy.
 

@@ -299,3 +299,38 @@ func countDirectoryDescriptors(t *testing.T, directory string) int {
 	}
 	return count
 }
+
+func TestSFTPDirectoryFstatAfterReplacement(t *testing.T) {
+	srv, addr, directory := startDirectorySFTPServer(t)
+	client := newDirectorySFTPClient(t, resourceSSH(t, addr))
+	handle := client.open("/listing")
+	moved := directory + "-moved"
+	if err := os.Rename(directory, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(directory, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Compare the entire attribute packet, including which fields are
+	// present. FSTAT must describe the directory now named /listing-moved.
+	attrs := func(kind byte, value string) []byte {
+		t.Helper()
+		reply, body := client.response(client.send(kind, value))
+		if reply != 105 { // SSH_FXP_ATTRS
+			t.Fatalf("request %d returned %d, want ATTRS", kind, reply)
+		}
+		data, err := io.ReadAll(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	if got, want := attrs(8, handle), attrs(17, "/listing-moved"); !bytes.Equal(got, want) {
+		t.Fatalf("directory FSTAT = %x, want %x", got, want)
+	}
+	waitDirectoryResources(t, srv, moved, 1)
+	client.expectStatus(4, handle, 0) // CLOSE
+	client.expectStatus(8, handle, 4) // FSTAT on a closed handle
+	waitDirectoryResources(t, srv, moved, 0)
+}
