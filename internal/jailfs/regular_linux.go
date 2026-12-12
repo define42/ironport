@@ -5,7 +5,6 @@ package jailfs
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"strconv"
 	"syscall"
 
@@ -138,9 +137,10 @@ func (p *PinnedFile) Open() (*os.File, error) {
 			return nil, &os.PathError{Op: "open", Path: p.path, Err: err}
 		}
 	}
-	// This descriptor has already been resolved inside the jail. Only use
-	// the basename as its display name in diagnostics and descriptor stats.
-	return os.NewFile(uintptr(fd), filepath.Base(CleanPath(p.path))), nil
+	// A rename can make the original path stale even before Open returns.
+	// Keep descriptor diagnostics independent of the client-supplied name.
+	// The protocol handlers retain their own paths for upload events.
+	return os.NewFile(uintptr(fd), "<jailed file>"), nil
 }
 
 func (p *PinnedFile) reopen(pin int) (int, error) {
