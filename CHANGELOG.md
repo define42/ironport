@@ -8,6 +8,11 @@ and patch releases; breaking API changes require a major version bump.
 
 ## Unreleased
 
+- SFTP and FTP/FTPS now reject a temporary-to-final rename while an upload
+  writer on the same server has the file open, including HTTP writers.
+  Retry after all writers close. Only a successful final rename emits
+  `CompletedUpload`.
+
 - FTP and FTPS now honor `ABOR` during data connection setup. Aborting
   `STOR` or `APPE` at this stage preserves existing files and prevents
   creation of empty files even if a data connection arrives late.

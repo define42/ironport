@@ -360,3 +360,50 @@ func assertRegularDescriptorContents(t *testing.T, file *os.File, want string) {
 		t.Fatalf("file contents = %q, %v; want %q", contents, err, want)
 	}
 }
+
+func TestPinnedUploadKeepsIdentityUntilOpen(t *testing.T) {
+	fs, root := newDirectoryTestFS(t)
+	writeDirectoryTestFile(t, root, "original", "prefix")
+	pin, err := fs.PinRegular("original", os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Rename("original", "moved"); err != nil {
+		t.Fatal(err)
+	}
+	writeDirectoryTestFile(t, root, "original", "replacement")
+	if id, ok, err := fs.RegularID("moved"); err != nil || !ok || id != pin.ID {
+		t.Fatal("rename lost pinned identity")
+	}
+	file, err := pin.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	if _, err := pin.Open(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("opening a consumed pin = %v", err)
+	}
+	if _, err := file.WriteString("suffix"); err != nil {
+		t.Fatal(err)
+	}
+	assertRegularPathContents(t, fs, "moved", "prefixsuffix")
+	assertRegularPathContents(t, fs, "original", "replacement")
+}
+
+func TestPinnedUploadChecksIdentityBeforeTruncating(t *testing.T) {
+	fs, root := newDirectoryTestFS(t)
+	writeDirectoryTestFile(t, root, "original", "keep")
+	pin, err := fs.PinRegular("original", os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a procfs reopen returning an unexpected inode.
+	pin.ID.ino++
+	if f, err := pin.Open(); !errors.Is(err, syscall.ESTALE) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("mismatched reopen = %v, want ESTALE", err)
+	}
+	assertRegularPathContents(t, fs, "original", "keep")
+}

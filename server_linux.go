@@ -103,25 +103,15 @@ type Server struct {
 	httpControlLogs           authLogSampler
 	httpRequestOnce           sync.Once
 	httpRequestSlots          chan struct{}
+	uploadTracker             uploadTracker
 	// completedUploads receives upload notifications. Use CompletedUploads to
 	// access it as a receive-only stream.
 	completedUploads chan CompletedUpload
 	// authEvents receives authentication/session notifications. Use AuthEvents
 	// to access it as a receive-only stream.
 	authEvents chan AuthEvent
-	// tempExtensions is an optional list of file extensions (each beginning
-	// with a leading dot, e.g. ".tmp", ".writing") that mark files as still
-	// being written and therefore not yet "complete".
-	//
-	// When set:
-	//   - A successful upload whose filename ends with one of these
-	//     extensions is NOT announced on CompletedUploads.
-	//   - When a file is renamed from a name ending with one of these
-	//     extensions to a name that does NOT end with any of them, the new
-	//     path is announced on CompletedUploads, signalling that the upload
-	//     is finally complete.
-	//
-	// Matching is case-insensitive.
+	// tempExtensions contains normalized, case-insensitive suffixes that
+	// defer completion until a final rename after all writers close.
 	tempExtensions []string
 	// idleTimeout bounds how long an authenticated SFTP connection may sit
 	// without receiving any data before being closed. A zero value selects

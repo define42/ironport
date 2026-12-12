@@ -169,6 +169,17 @@ func TestAuthEventsBufferSize(t *testing.T) {
 	}
 }
 
+func closeFTPTestUpload(t *testing.T, session *ftpSession, name string) {
+	t.Helper()
+	file, upload, err := session.server.uploadTracker.open(session.fs, name, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.closeUpload(file, upload, name, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFTPSessionAnnounceUploadUsesCapturedCompletedUploads(t *testing.T) {
 	serverUploads := make(chan CompletedUpload, 1)
 	sessionUploads := make(chan CompletedUpload, 1)
@@ -181,7 +192,9 @@ func TestFTPSessionAnnounceUploadUsesCapturedCompletedUploads(t *testing.T) {
 		uploads:  sessionUploads,
 	}
 
-	fs.announceUpload("/upload.txt", "/srv/upload.txt")
+	root := t.TempDir()
+	fs.fs = handleTestJail(t, root, nil).fs
+	closeFTPTestUpload(t, fs, "/upload.txt")
 
 	select {
 	case got := <-sessionUploads:
@@ -191,8 +204,8 @@ func TestFTPSessionAnnounceUploadUsesCapturedCompletedUploads(t *testing.T) {
 		if got.FilePath != "/upload.txt" {
 			t.Errorf("FilePath = %q; want /upload.txt", got.FilePath)
 		}
-		if got.FullFilePath != "/srv/upload.txt" {
-			t.Errorf("FullFilePath = %q; want /srv/upload.txt", got.FullFilePath)
+		if got.FullFilePath != filepath.Join(root, "upload.txt") {
+			t.Errorf("FullFilePath = %q; want upload.txt under the session root", got.FullFilePath)
 		}
 		if got.Protocol != CompletedUploadProtocolFTP {
 			t.Errorf("Protocol = %q; want %q", got.Protocol, CompletedUploadProtocolFTP)
@@ -203,7 +216,7 @@ func TestFTPSessionAnnounceUploadUsesCapturedCompletedUploads(t *testing.T) {
 
 	select {
 	case got := <-serverUploads:
-		t.Fatalf("announceUpload sent to server CompletedUploads after session capture: %+v", got)
+		t.Fatalf("closeUpload sent to server CompletedUploads after session capture: %+v", got)
 	default:
 	}
 }
@@ -272,8 +285,10 @@ func TestFTPSessionAnnounceUploadDefersTempAndDropsWhenQueueFull(t *testing.T) {
 		uploads:  uploads,
 	}
 
-	fs.announceUpload("/deferred.tmp", "/srv/deferred.tmp")
-	fs.announceUpload("/dropped.txt", "/srv/dropped.txt")
+	fs.server = &Server{}
+	fs.fs = handleTestJail(t, t.TempDir(), nil).fs
+	closeFTPTestUpload(t, fs, "/deferred.tmp")
+	closeFTPTestUpload(t, fs, "/dropped.txt")
 
 	select {
 	case got := <-uploads:

@@ -4,7 +4,6 @@ package ironport
 
 import (
 	"log"
-	"os"
 	"path"
 	"strings"
 	"time"
@@ -42,39 +41,22 @@ const (
 	AuthFailureThrottled AuthFailureReason = "Throttled"
 )
 
-// publishUpload sends evt to uploads without blocking the caller. When the
-// channel buffer is full the event is dropped and a single line is logged so
-// operators can spot a slow consumer.
-func publishUpload(uploads chan<- CompletedUpload, evt CompletedUpload) {
+// tryPublishUpload allows the tracker to order the nonblocking send with
+// opens and renames without calling the application's logger under a lock.
+func tryPublishUpload(uploads chan<- CompletedUpload, evt CompletedUpload) bool {
 	if uploads == nil {
-		return
+		return true
 	}
 	select {
 	case uploads <- evt:
+		return true
 	default:
-		log.Printf("upload complete: CompletedUploads queue full, notification for %q dropped", evt.FilePath)
+		return false
 	}
 }
 
-// maybeAnnounceTempRename publishes a CompletedUpload event when a file is
-// renamed from a deferred (temp-suffixed or dotfile) name to a final name that
-// is neither (matching is case-insensitive and the extension list comes from
-// Config.TempExtensions). The rename is only treated as a completed upload when
-// the destination is a regular file: jailfs.FS.Rename also permits directory
-// renames (for example /.staging -> /staging), and announcing those as uploads
-// would deliver a false CompletedUpload event for a directory. destInfo is the
-// stat of the destination after the rename (nil if it could not be stat'd). It
-// is a no-op in every other case, so both protocols share the same "rename
-// completes an upload" decision and log line.
-func maybeAnnounceTempRename(uploads chan<- CompletedUpload, tempExts []string, oldPath string, destInfo os.FileInfo, evt CompletedUpload) {
-	if !shouldDeferCompletion(oldPath, tempExts) || shouldDeferCompletion(evt.FilePath, tempExts) {
-		return
-	}
-	if destInfo == nil || !destInfo.Mode().IsRegular() {
-		return
-	}
-	log.Printf("upload complete via rename: %q -> %q", oldPath, evt.FilePath)
-	publishUpload(uploads, evt)
+func logDroppedUpload(name string) {
+	log.Printf("upload complete: CompletedUploads queue full, notification for %q dropped", name)
 }
 
 // CompletedUpload describes a file upload that has finished successfully.

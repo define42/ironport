@@ -3,6 +3,7 @@
 package ironport
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -661,7 +662,7 @@ func (f *ftpSession) cmdDelete(arg string) {
 		_ = f.reply(550, "permission denied")
 		return
 	}
-	if err := f.fs.Remove(f.cleanPath(arg)); err != nil {
+	if err := f.server.uploadTracker.remove(f.fs, f.cleanPath(arg)); err != nil {
 		_ = f.reply(550, ftpErrMsg(err))
 		return
 	}
@@ -730,17 +731,20 @@ func (f *ftpSession) cmdRnto(arg string) {
 	f.rnfrPath = ""
 
 	newPath := f.cleanPath(arg)
-	if err := f.fs.Rename(oldPath, newPath); err != nil {
-		_ = f.reply(550, ftpErrMsg(err))
-		return
-	}
-	destInfo, _ := f.fs.Stat(newPath)
-	maybeAnnounceTempRename(f.uploads, f.tempExts, oldPath, destInfo, CompletedUpload{
+	err := f.server.uploadTracker.rename(f.fs, f.uploads, f.tempExts, oldPath, CompletedUpload{
 		Username:     f.username,
 		FullFilePath: f.fs.FullPath(newPath),
 		FilePath:     newPath,
 		ClientIP:     f.clientIP,
 		Protocol:     CompletedUploadProtocolFTP,
 	})
+	if errors.Is(err, errUploadBusy) {
+		_ = f.reply(450, errUploadBusy.Error())
+		return
+	}
+	if err != nil {
+		_ = f.reply(550, ftpErrMsg(err))
+		return
+	}
 	_ = f.reply(250, "renamed")
 }

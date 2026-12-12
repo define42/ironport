@@ -170,9 +170,10 @@ type Config struct {
 	// AuthLimits bounds authentication attempts and retry backoff jointly
 	// across SSH, FTP, and HTTP. Zero fields select secure defaults.
 	AuthLimits AuthLimitConfig
-	// TempExtensions marks file extensions that should defer completion
-	// notifications until a later rename to a non-temp name. Matching is
-	// case-insensitive.
+	// TempExtensions marks filenames whose completion notifications wait
+	// for a final rename. Close all upload writers before that rename or
+	// the server rejects it. Matching is case-insensitive. Dotfiles always
+	// count as temporary.
 	TempExtensions []string
 	// IdleTimeout bounds authenticated SFTP connection inactivity and FTP
 	// control-session inactivity between commands. Zero selects the package
