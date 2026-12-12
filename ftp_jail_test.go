@@ -13,8 +13,8 @@ func TestFTPAuthenticationCommitRetainsOpenedJail(t *testing.T) {
 	base, configuredRoot := newRetainedJailFixture(t)
 	u := UserInfo{Password: "pw", Root: configuredRoot, CanRead: true, CanWrite: true}
 	s, f := newFTPRevisionSession(t, u)
-	snapshot, fs, revision, ok := s.authenticateUser("alice", func(stored UserInfo) bool {
-		return checkPassword(stored.Password, "pw")
+	snapshot, fs, revision, ok := s.authenticateUser("alice", func(stored storedUser) bool {
+		return stored.checkPassword("pw")
 	})
 	if !ok {
 		t.Fatal("authentication failed")
@@ -25,6 +25,9 @@ func TestFTPAuthenticationCommitRetainsOpenedJail(t *testing.T) {
 	}
 	if !f.commitAuthentication(snapshot, revision, fs) {
 		t.Fatal("authentication commit failed after root pathname replacement")
+	}
+	if snapshot.Password != "" || f.user.Password != "" {
+		t.Fatal("authentication retained a plaintext password")
 	}
 	var output bytes.Buffer
 	f.w = bufio.NewWriter(&output)

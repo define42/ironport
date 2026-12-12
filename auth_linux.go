@@ -75,13 +75,12 @@ func permissionsFor(u UserInfo, username, jailRoot string) *ssh.Permissions {
 	}
 }
 
-// checkPassword performs a SHA-256-normalized constant-time comparison between
-// stored and supplied passwords, and rejects empty stored/supplied credentials.
-func checkPassword(storedPw, suppliedPw string) bool {
-	storedHash := sha256.Sum256([]byte(storedPw))
+// checkPassword always hashes and compares the supplied password, including
+// for unknown users and users with password authentication disabled.
+func (u storedUser) checkPassword(suppliedPw string) bool {
 	suppliedHash := sha256.Sum256([]byte(suppliedPw))
-	match := subtle.ConstantTimeCompare(storedHash[:], suppliedHash[:]) == 1
-	return match && len(storedPw) > 0 && len(suppliedPw) > 0
+	match := subtle.ConstantTimeCompare(u.passwordHash[:], suppliedHash[:]) == 1
+	return match && u.passwordEnabled && suppliedPw != ""
 }
 
 // authenticateUser performs the credential check shared by SFTP, FTP, and
@@ -97,11 +96,11 @@ func checkPassword(storedPw, suppliedPw string) bool {
 //
 // keyCheck supplies a password comparator for PasswordCallback and a
 // constant-time-padded key comparator for VerifiedPublicKeyCallback. It receives
-// the zero-value UserInfo for unknown users, so it MUST be constant-time
+// the zero-value storedUser for unknown users, so it MUST be constant-time
 // (independent of stored password length and AuthorizedKeys count) to avoid
 // leaking username existence; checkPassword and the public-key timing pad
 // already satisfy this.
-func (s *Server) authenticateUser(username string, keyCheck func(stored UserInfo) bool) (UserInfo, *jailfs.FS, uint64, bool) {
+func (s *Server) authenticateUser(username string, keyCheck func(stored storedUser) bool) (UserInfo, *jailfs.FS, uint64, bool) {
 	u, revision, ok := s.userSnapshot(username)
 	if !keyCheck(u) || !ok {
 		return UserInfo{}, nil, 0, false
@@ -116,7 +115,7 @@ func (s *Server) authenticateUser(username string, keyCheck func(stored UserInfo
 		return UserInfo{}, nil, 0, false
 	}
 	u.Root = jfs.FullPath(".")
-	return u, jfs, revision, true
+	return u.UserInfo, jfs, revision, true
 }
 
 // matchAuthorizedKey reports whether the presented SSH public key matches any

@@ -126,9 +126,9 @@ func checkRevisionAuthentication(t *testing.T, original UserInfo, update func(*S
 	s := NewServer(&Config{Users: map[string]UserInfo{"alice": original}})
 	_, before, _ := s.userSnapshot("alice")
 	beforeFDs := countRetainedJailDescriptors(t, original.Root)
-	_, root, revision, ok := s.authenticateUser("alice", func(stored UserInfo) bool {
+	_, root, revision, ok := s.authenticateUser("alice", func(stored storedUser) bool {
 		update(s)
-		return checkPassword(stored.Password, original.Password)
+		return stored.checkPassword(original.Password)
 	})
 	if root != nil {
 		t.Cleanup(func() { _ = root.Close() })
@@ -437,8 +437,8 @@ func checkRevisionRetry(t *testing.T, first, second ssh.PublicKey, update func(*
 	if matchAuthorizedKey(current.AuthorizedKeys, first) != wantOld || matchAuthorizedKey(current.AuthorizedKeys, second) != wantSecond {
 		t.Fatal("retry applied key update to the wrong snapshot")
 	}
-	if current.Password != wantPassword {
-		t.Fatalf("retry password=%q; want %q", current.Password, wantPassword)
+	if !current.checkPassword(wantPassword) {
+		t.Fatal("retry applied the wrong password")
 	}
 }
 

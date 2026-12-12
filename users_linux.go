@@ -3,6 +3,7 @@
 package ironport
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"slices"
 
@@ -14,14 +15,31 @@ import (
 // configured root component and literal ".." components are rejected. Relative
 // roots are resolved from the working directory at authentication time.
 type UserInfo struct {
-	Password       string
+	Password       string          // plaintext input to NewServer and AddUser; empty disables password login
 	AuthorizedKeys []ssh.PublicKey // public keys allowed for SFTP authentication; nil or empty means public-key auth is disabled for this user
 	Root           string          // jail root on disk, e.g. /srv/sftp/alice
 	CanRead        bool            // allow read/download/list operations
 	CanWrite       bool            // allow write/upload/delete/rename operations
 }
 
-func cloneUserInfo(u UserInfo) UserInfo {
+// storedUser holds the server's copy of a user. Only registration hashes the
+// password. Snapshots and key updates copy the verifier unchanged.
+type storedUser struct {
+	UserInfo
+
+	passwordHash    [sha256.Size]byte
+	passwordEnabled bool
+}
+
+func newStoredUser(user UserInfo) storedUser {
+	passwordEnabled := user.Password != ""
+	passwordHash := sha256.Sum256([]byte(user.Password))
+	user.Password = ""
+	user.AuthorizedKeys = slices.Clone(user.AuthorizedKeys)
+	return storedUser{UserInfo: user, passwordHash: passwordHash, passwordEnabled: passwordEnabled}
+}
+
+func (u storedUser) clone() storedUser {
 	u.AuthorizedKeys = slices.Clone(u.AuthorizedKeys)
 	return u
 }
@@ -31,8 +49,11 @@ func cloneUserInfo(u UserInfo) UserInfo {
 // values; duplicates and nil entries do not change which keys may authenticate.
 // Call without s.mu: application-provided PublicKey.Marshal methods may block
 // or call back into the server.
-func sameUserAuthentication(a, b UserInfo) bool {
-	if a.Password != b.Password || a.Root != b.Root || a.CanRead != b.CanRead || a.CanWrite != b.CanWrite {
+func sameUserAuthentication(a, b storedUser) bool {
+	if subtle.ConstantTimeCompare(a.passwordHash[:], b.passwordHash[:]) != 1 || a.passwordEnabled != b.passwordEnabled {
+		return false
+	}
+	if a.Root != b.Root || a.CanRead != b.CanRead || a.CanWrite != b.CanWrite {
 		return false
 	}
 	return slices.Equal(authorizedKeyValues(a.AuthorizedKeys), authorizedKeyValues(b.AuthorizedKeys))
@@ -58,14 +79,14 @@ func authorizedKeyValues(keys []ssh.PublicKey) []string {
 // remove-and-readd of an otherwise identical user. The returned revision
 // identifies exactly the published configuration for later diagnostics.
 func (s *Server) replaceUser(username string, info UserInfo) (uint64, []func()) {
-	info = cloneUserInfo(info)
+	stored := newStoredUser(info)
 	for {
 		s.mu.RLock()
 		previous, existed := s.users[username]
-		previous = cloneUserInfo(previous)
+		previous = previous.clone()
 		revision := s.userRevisions[username]
 		s.mu.RUnlock()
-		unchanged := existed && revision != 0 && sameUserAuthentication(previous, info)
+		unchanged := existed && revision != 0 && sameUserAuthentication(previous, stored)
 
 		s.mu.Lock()
 		_, exists := s.users[username]
@@ -74,9 +95,9 @@ func (s *Server) replaceUser(username string, info UserInfo) (uint64, []func()) 
 			continue
 		}
 		if s.users == nil {
-			s.users = make(map[string]UserInfo)
+			s.users = make(map[string]storedUser)
 		}
-		s.users[username] = info
+		s.users[username] = stored
 		var toClose []func()
 		if !unchanged {
 			revision = s.bumpUserRevisionLocked(username)
@@ -87,29 +108,29 @@ func (s *Server) replaceUser(username string, info UserInfo) (uint64, []func()) 
 	}
 }
 
-func cloneUsers(users map[string]UserInfo) map[string]UserInfo {
+func storeUsers(users map[string]UserInfo) map[string]storedUser {
 	if users == nil {
 		return nil
 	}
-	cloned := make(map[string]UserInfo, len(users))
+	cloned := make(map[string]storedUser, len(users))
 	for username, info := range users {
-		cloned[username] = cloneUserInfo(info)
+		cloned[username] = newStoredUser(info)
 	}
 	return cloned
 }
 
-func (s *Server) userSnapshot(username string) (UserInfo, uint64, bool) {
+func (s *Server) userSnapshot(username string) (storedUser, uint64, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	u, ok := s.users[username]
 	if !ok {
-		return UserInfo{}, 0, false
+		return storedUser{}, 0, false
 	}
 	revision, ok := s.userRevisions[username]
 	if !ok {
-		return UserInfo{}, 0, false
+		return storedUser{}, 0, false
 	}
-	return cloneUserInfo(u), revision, true
+	return u.clone(), revision, true
 }
 
 // bumpUserRevisionLocked assigns a server-lifetime-unique revision to the
@@ -169,7 +190,7 @@ func (s *Server) RemoveUser(username string) {
 // It is safe to call concurrently with active connections.
 func (s *Server) RemoveAllUsers() {
 	s.mu.Lock()
-	s.users = make(map[string]UserInfo)
+	s.users = make(map[string]storedUser)
 	s.userRevisions = make(map[string]uint64)
 	var toClose []func()
 	for nc, state := range s.activeConns {
@@ -196,7 +217,7 @@ func (s *Server) AddUserKey(username string, key ssh.PublicKey) {
 	for {
 		s.mu.RLock()
 		u, ok := s.users[username]
-		u = cloneUserInfo(u)
+		u = u.clone()
 		revision := s.userRevisions[username]
 		s.mu.RUnlock()
 		if !ok {
@@ -237,7 +258,7 @@ func (s *Server) RemoveUserKey(username string, key ssh.PublicKey) {
 	for {
 		s.mu.RLock()
 		u, ok := s.users[username]
-		u = cloneUserInfo(u)
+		u = u.clone()
 		revision := s.userRevisions[username]
 		s.mu.RUnlock()
 		if !ok {

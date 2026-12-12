@@ -58,7 +58,7 @@ type Server struct {
 	// has negotiated PBSZ followed by PROT P.
 	ftpRequireTLS bool
 	// users maps usernames to their credentials and jail roots.
-	users map[string]UserInfo
+	users map[string]storedUser
 	// Revisions distinguish each authentication configuration, including a
 	// removed user subsequently recreated with the same credentials.
 	userRevisions    map[string]uint64
@@ -204,7 +204,7 @@ func NewServer(config *Config) *Server {
 		ftpAllowActiveMode:         config.FtpAllowActiveMode,
 		ftpPassiveAdvertisedIP:     strings.TrimSpace(config.FtpPassiveAdvertisedIP),
 		ftpRequireTLS:              config.FtpRequireTLS,
-		users:                      cloneUsers(config.Users),
+		users:                      storeUsers(config.Users),
 		sftpSigner:                 config.SftpSigner,
 		completedUploads:           newCompletedUploadsChannel(config.CompletedUploadSize),
 		authEvents:                 newAuthEventsChannel(config.AuthEventSize),

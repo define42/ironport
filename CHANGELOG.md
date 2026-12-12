@@ -8,6 +8,10 @@ and patch releases; breaking API changes require a major version bump.
 
 ## Unreleased
 
+- `NewServer` and `AddUser` now store a SHA-256 digest and clear the plaintext
+  password in the server's copy of each user. The public API and caller-owned
+  configuration remain unchanged.
+
 - FTP and FTPS now honor `ABOR` during data connection setup. Aborting
   `STOR` or `APPE` at this stage preserves existing files and prevents
   creation of empty files even if a data connection arrives late.

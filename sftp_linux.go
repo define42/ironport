@@ -127,7 +127,7 @@ func (s *Server) checkSSHKeyQuery(c ssh.ConnMetadata, key ssh.PublicKey, authEve
 // key. A query's first proof reuses its already-consumed token.
 // Successful permissions carry an owned jail descriptor. Every new auth callback
 // must transfer that ownership through sshAuthState.config or close it itself.
-func (s *Server) authenticateSSH(c ssh.ConnMetadata, keyCheck func(UserInfo) bool, queryAdmission *authlimit.Attempt, authEvents chan<- AuthEvent) (*ssh.Permissions, error) {
+func (s *Server) authenticateSSH(c ssh.ConnMetadata, keyCheck func(storedUser) bool, queryAdmission *authlimit.Attempt, authEvents chan<- AuthEvent) (*ssh.Permissions, error) {
 	clientIP := netconn.RemoteIP(c.RemoteAddr())
 	var attempt authlimit.Attempt
 	var retry time.Duration
@@ -156,7 +156,7 @@ func (s *Server) authenticateSSH(c ssh.ConnMetadata, keyCheck func(UserInfo) boo
 // and public-key-based authentication enabled.
 //
 // Password authentication succeeds when the supplied password matches the
-// stored Password (constant-time comparison).
+// stored digest (constant-time comparison).
 //
 // Public-key authentication succeeds when the presented key matches any entry
 // in the user's AuthorizedKeys slice (constant-time comparison of wire-format
@@ -171,14 +171,8 @@ func (s *Server) sshServerConfig() *ssh.ServerConfig {
 		MACs:                    slices.Clone(s.sshMACs),
 		PublicKeyAuthAlgorithms: slices.Clone(s.sshPublicKeyAuthAlgorithms),
 		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			return s.authenticateSSH(c, func(u UserInfo) bool {
-				// checkPassword treats an empty stored password as
-				// "no password set" and rejects it. Passing u.Password
-				// directly works for both the existing-user and
-				// unknown-user (zero-value UserInfo) cases, and the SHA-256
-				// length-normalisation inside checkPassword keeps the
-				// comparison constant-time regardless.
-				return checkPassword(u.Password, string(pass))
+			return s.authenticateSSH(c, func(u storedUser) bool {
+				return u.checkPassword(string(pass))
 			}, nil, authEvents)
 		},
 		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -202,7 +196,7 @@ func (s *Server) sshServerConfig() *ssh.ServerConfig {
 			}
 			// Signature verification has proved key ownership. Re-read current
 			// credentials and permissions before opening and retaining the jail.
-			return s.authenticateSSH(c, func(u UserInfo) bool {
+			return s.authenticateSSH(c, func(u storedUser) bool {
 				return matchAuthorizedKey(u.AuthorizedKeys, key)
 			}, admission, authEvents)
 		},

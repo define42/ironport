@@ -24,7 +24,7 @@ A production-ready, embeddable SFTP server and FTP server library for Go with a 
 - **Handshake timeout** — connections that do not complete the SSH handshake within 30 seconds are dropped
 - **SSH algorithm pinning** — optionally constrain SSH key exchange, ciphers, MACs, and public-key auth signature algorithms
 - **Idle-session timeout** — configurable via `IdleTimeout` on the config (default 15 minutes); inactive authenticated SFTP sessions are reaped
-- **Empty-password protection** — users whose stored `Password` is empty cannot authenticate via password, and empty supplied passwords are always rejected
+- **Empty-password protection** — an empty `UserInfo.Password` disables password authentication for that user. Empty passwords supplied at login are always rejected
 - **Chown opt-in** — pathname `Setstat` requests that try to change file ownership (uid/gid) are rejected with a permission error unless `SftpAllowChown` is explicitly set to `true` on the config. Symlink creation by clients is always refused, while SFTP access/modification time changes (`Chtimes`) are applied through the same fd-relative jail policy.
 
 For users with read permission, SFTP `FSTAT` reads metadata from the open file
@@ -583,6 +583,18 @@ resources after admission capacity has been returned.
 The handler imposes no upload-size limit of its own (matching SFTP/FTP); wrap it
 with `http.MaxBytesReader`, or bound the request body at your reverse proxy, if
 you need a cap.
+
+## Password handling
+
+Pass the original password in `UserInfo.Password`. `NewServer` and `AddUser`
+compute its SHA-256 digest and clear the password field in the server's copy.
+SFTP, FTP/FTPS and HTTP compare the digest of each supplied password with the
+stored digest in constant time. The caller's configuration remains unchanged.
+
+Clearing a Go string drops a reference and cannot guarantee memory erasure.
+Protect the caller's configuration and process dumps. The in-memory digest
+is unsalted and fast to guess offline, so it is unsuitable for persistent
+password storage.
 
 ## Public-key authentication
 

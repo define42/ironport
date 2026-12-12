@@ -32,8 +32,8 @@ func TestFTPAuthenticationCommitRejectsStaleOrClosedConnections(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			u := UserInfo{Password: "pw", Root: t.TempDir(), CanRead: true}
 			s, f := newFTPRevisionSession(t, u)
-			snapshot, jfs, revision, ok := s.authenticateUser("alice", func(stored UserInfo) bool {
-				return checkPassword(stored.Password, "pw")
+			snapshot, jfs, revision, ok := s.authenticateUser("alice", func(stored storedUser) bool {
+				return stored.checkPassword("pw")
 			})
 			if !ok {
 				t.Fatal("initial credential check failed")

@@ -236,8 +236,8 @@ func (s *Server) httpAuthenticate(w http.ResponseWriter, r *http.Request) (usern
 		s.rejectHTTPUpload(w, r, http.StatusTooManyRequests)
 		return "", UserInfo{}, nil, false
 	}
-	u, jail, _, authOK := s.authenticateUser(reqUser, func(stored UserInfo) bool {
-		return checkPassword(stored.Password, reqPass)
+	u, jail, _, authOK := s.authenticateUser(reqUser, func(stored storedUser) bool {
+		return stored.checkPassword(reqPass)
 	})
 	if !authOK {
 		s.authFailed(attempt, reqUser, clientIP, CompletedUploadProtocolHTTP, s.authEventsChan(), false)

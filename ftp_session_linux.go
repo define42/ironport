@@ -12,7 +12,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -417,8 +416,8 @@ func parseFTPCommand(line string) (string, string) {
 }
 
 func (f *ftpSession) authenticate(pass string) bool {
-	u, jfs, revision, ok := f.server.authenticateUser(f.username, func(stored UserInfo) bool {
-		return checkPassword(stored.Password, pass)
+	u, jfs, revision, ok := f.server.authenticateUser(f.username, func(stored storedUser) bool {
+		return stored.checkPassword(pass)
 	})
 	if !ok {
 		return false
@@ -442,11 +441,9 @@ func (f *ftpSession) commitAuthentication(u UserInfo, revision uint64, jfs *jail
 	f.closeJail()
 	f.fs = jfs
 	f.user = UserInfo{
-		Password:       u.Password,
-		Root:           u.Root,
-		CanRead:        u.CanRead,
-		CanWrite:       u.CanWrite,
-		AuthorizedKeys: slices.Clone(u.AuthorizedKeys),
+		Root:     u.Root,
+		CanRead:  u.CanRead,
+		CanWrite: u.CanWrite,
 	}
 	f.authenticated = true
 	f.cwd = "/"

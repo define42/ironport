@@ -183,8 +183,8 @@ func assertEscapedRootDiagnostic(t *testing.T, output string, fields ...string) 
 
 func assertRootAuthenticationRejected(t *testing.T, server *Server, username, password string) {
 	t.Helper()
-	_, jfs, revision, ok := server.authenticateUser(username, func(user UserInfo) bool {
-		return checkPassword(user.Password, password)
+	_, jfs, revision, ok := server.authenticateUser(username, func(user storedUser) bool {
+		return user.checkPassword(password)
 	})
 	if jfs != nil {
 		_ = jfs.Close()
