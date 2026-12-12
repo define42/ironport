@@ -8,6 +8,10 @@ and patch releases; breaking API changes require a major version bump.
 
 ## Unreleased
 
+- Fixed silent data reordering when SFTP clients pipeline writes to the
+  same append handle. Both write-only and read/write handles now append
+  data in the order the server receives the requests.
+
 - Increased the default `CompletedUploads` notification buffer from 64 to
   65,536 entries. Explicit positive `CompletedUploadSize` values are unchanged;
   non-positive values now select the larger default.
